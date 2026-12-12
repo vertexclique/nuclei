@@ -10,9 +10,12 @@
 
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
+#[cfg(feature = "iouring")]
 use super::durable::ring_calls;
 use super::*;
+#[cfg(feature = "iouring")]
 use crate::fs::file::FileIo;
+#[cfg(feature = "iouring")]
 use crate::syscore::linux::iouring::ring::sys::Opcode;
 
 /// A directory for files opened for direct IO, removed when it drops, or
@@ -96,6 +99,7 @@ fn at_page(buf: &mut [u8], shift: usize, len: usize) -> &mut [u8] {
 
 /// The calls the kernel was asked for on `io` since the last look, on the
 /// ring or the blocking pool: (`b'r'` or `b'w'`, length, offset).
+#[cfg(feature = "iouring")]
 fn kernel_calls(io: &FileIo) -> Vec<(u8, usize, u64)> {
     let mut calls: Vec<_> = ring_calls()
         .map(|(_, entries)| entries)
@@ -111,6 +115,7 @@ fn kernel_calls(io: &FileIo) -> Vec<(u8, usize, u64)> {
     calls
 }
 
+#[cfg(feature = "iouring")]
 #[test]
 fn a_direct_read_of_4_kib_is_one_read_of_4_kib() {
     let Some(dir) = direct_dir("read") else {
@@ -148,6 +153,7 @@ fn a_direct_read_of_4_kib_is_one_read_of_4_kib() {
     });
 }
 
+#[cfg(feature = "iouring")]
 #[test]
 fn a_direct_write_of_1_mib_is_one_write() {
     let Some(dir) = direct_dir("write") else {

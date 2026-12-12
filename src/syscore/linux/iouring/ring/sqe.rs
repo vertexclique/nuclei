@@ -106,6 +106,41 @@ impl Sqe {
         })
     }
 
+    /// Reads up to `len` bytes at file `offset` into `buf`, which must lie inside registered buffer
+    /// number `buf_index` (see `Ring::register_buffers`). The registered region must stay valid
+    /// and unmoved until the final completion.
+    pub(crate) fn read_fixed(
+        fd: RawFd,
+        buf: *mut u8,
+        len: u32,
+        offset: u64,
+        buf_index: u16,
+    ) -> Self {
+        Self::new(Opcode::ReadFixed, fd).with(|s| {
+            s.addr = addr(buf);
+            s.len = len;
+            s.off = offset;
+            s.buf_index = buf_index;
+        })
+    }
+
+    /// Writes `len` bytes from `buf` at file `offset`, `buf` lying inside registered buffer number
+    /// `buf_index`. The registered region must stay valid and unmoved until the final completion.
+    pub(crate) fn write_fixed(
+        fd: RawFd,
+        buf: *const u8,
+        len: u32,
+        offset: u64,
+        buf_index: u16,
+    ) -> Self {
+        Self::new(Opcode::WriteFixed, fd).with(|s| {
+            s.addr = addr(buf);
+            s.len = len;
+            s.off = offset;
+            s.buf_index = buf_index;
+        })
+    }
+
     /// Scatter read into `count` iovecs at `iov`, at file `offset`. The iovec array and the buffers
     /// it names must both stay valid and unmoved until the final completion.
     pub(crate) fn readv(fd: RawFd, iov: *const libc::iovec, count: u32, offset: u64) -> Self {
