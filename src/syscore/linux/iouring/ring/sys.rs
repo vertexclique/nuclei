@@ -49,7 +49,8 @@ pub(crate) struct IoUringSqe {
     pub pad: u64,
 }
 
-/// Completion queue entry: 16 bytes.
+/// Completion queue entry: 16 bytes (a ring made with `IORING_SETUP_CQE32` follows each with
+/// 16 more bytes, which this struct does not hold: see `Cq`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IoUringCqe {
@@ -289,6 +290,8 @@ pub(crate) const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
 pub(crate) const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
 pub(crate) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 pub(crate) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+pub(crate) const IORING_SETUP_SQE128: u32 = 1 << 10;
+pub(crate) const IORING_SETUP_CQE32: u32 = 1 << 11;
 pub(crate) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 pub(crate) const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
 
@@ -344,6 +347,7 @@ pub(crate) const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 pub(crate) const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 
 // io_uring_register opcodes.
+pub(crate) const IORING_REGISTER_BUFFERS: u32 = 0;
 pub(crate) const IORING_REGISTER_PROBE: u32 = 8;
 pub(crate) const IORING_REGISTER_ENABLE_RINGS: u32 = 12;
 pub(crate) const IORING_REGISTER_IOWQ_MAX_WORKERS: u32 = 19;

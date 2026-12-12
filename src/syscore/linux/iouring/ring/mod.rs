@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) use queue::{Completions, SqFull};
+pub(crate) use queue::{Completions, Push128Error, SqFull};
 pub(crate) use sqe::Sqe;
 pub(crate) use sys::*;
 
@@ -74,6 +74,12 @@ pub(crate) struct RingConfig {
     /// for the single-issuer ring, and only where [`taskrun::flag_works`] says the kernel keeps
     /// the flag.
     pub taskrun_flag: bool,
+    /// Give every submission slot 128 bytes (`IORING_SETUP_SQE128`), for the operations whose
+    /// entry is that long, such as `IORING_OP_URING_CMD`. A kernel without it refuses the ring.
+    pub sqe128: bool,
+    /// Give every completion 32 bytes (`IORING_SETUP_CQE32`), for the operations whose result is
+    /// that long, such as an NVMe passthrough command. A kernel without it refuses the ring.
+    pub cqe32: bool,
 }
 
 impl RingConfig {
@@ -90,6 +96,8 @@ impl RingConfig {
             recv_buffers: 0,
             recv_buffer_size: 0,
             taskrun_flag: false,
+            sqe128: false,
+            cqe32: false,
         }
     }
 
@@ -123,6 +131,8 @@ impl From<&IoUringConfiguration> for RingConfig {
             recv_buffers: c.recv_buffers,
             recv_buffer_size: c.recv_buffer_size,
             taskrun_flag: false,
+            sqe128: false,
+            cqe32: false,
         }
     }
 }
@@ -150,6 +160,12 @@ pub(crate) fn setup_flags(cfg: &RingConfig, no_sqarray: bool) -> u32 {
     }
     if cfg.start_disabled {
         flags |= IORING_SETUP_R_DISABLED;
+    }
+    if cfg.sqe128 {
+        flags |= IORING_SETUP_SQE128;
+    }
+    if cfg.cqe32 {
+        flags |= IORING_SETUP_CQE32;
     }
     if no_sqarray {
         flags |= IORING_SETUP_NO_SQARRAY;
@@ -188,7 +204,7 @@ impl fmt::Display for Refusal {
         match self {
             Self::NotInKernel => f.write_str("this kernel has no io_uring support"),
             Self::FloorFlags => {
-                f.write_str("the kernel lacks the io_uring features this runtime needs")
+                f.write_str("the kernel lacks the io_uring features this ring needs")
             }
             Self::Feature(name) => write!(f, "the kernel's io_uring lacks {name}"),
             Self::Registration(name) => write!(f, "the kernel's io_uring refuses {name}"),
@@ -319,9 +335,12 @@ impl Ring {
         } else {
             0
         };
-        let cq_len =
-            params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<IoUringCqe>();
-        let sqes_len = params.sq_entries as usize * size_of::<IoUringSqe>();
+        let cqe_wide = params.flags & IORING_SETUP_CQE32 != 0;
+        let cqe_len = size_of::<IoUringCqe>() * if cqe_wide { 2 } else { 1 };
+        let cq_len = params.cq_off.cqes as usize + params.cq_entries as usize * cqe_len;
+        let wide = params.flags & IORING_SETUP_SQE128 != 0;
+        let slot_len = size_of::<IoUringSqe>() * if wide { 2 } else { 1 };
+        let sqes_len = params.sq_entries as usize * slot_len;
 
         let ring_map = sys::Mapping::ring(fd.as_raw_fd(), sq_len.max(cq_len), IORING_OFF_SQ_RING)?;
         let sqes_map = sys::Mapping::ring(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
@@ -335,8 +354,9 @@ impl Ring {
                     sqes_map.as_ptr().cast(),
                     params.sq_entries,
                     has_array,
+                    wide,
                 ),
-                Cq::new(ring_map.as_ptr(), &params.cq_off, params.cq_entries),
+                Cq::new(ring_map.as_ptr(), &params.cq_off, params.cq_entries, cqe_wide),
             )
         };
         let mut ring = Ring {
@@ -403,6 +423,16 @@ impl Ring {
     /// Queues `sqe`; nothing reaches the kernel until [`Ring::submit`] or [`Ring::submit_and_wait`].
     pub(crate) fn push(&mut self, sqe: &Sqe) -> Result<(), SqFull> {
         self.sq.push(sqe)
+    }
+
+    /// Queues a 128-byte entry, `head` followed by the 64 bytes of `tail`; only a ring made with
+    /// `sqe128` takes one, any other answers [`Push128Error::NotSqe128`].
+    pub(crate) fn push_wide(
+        &mut self,
+        head: &IoUringSqe,
+        tail: &[u8; 64],
+    ) -> Result<(), Push128Error> {
+        self.sq.push_wide(head, tail)
     }
 
     /// Drains the completions that have arrived; see [`queue::Cq::completions`].
@@ -535,6 +565,23 @@ impl Ring {
     unsafe fn register(&self, opcode: u32, arg: *const c_void, nr_args: u32) -> io::Result<u32> {
         // SAFETY: forwarded from the caller; the fd is this ring's own.
         unsafe { io_uring_register(self.fd.as_raw_fd(), opcode, arg, nr_args) }
+    }
+
+    /// Registers `iovs` as the ring's fixed buffers, numbered from 0 in the order given, for the
+    /// `ReadFixed` and `WriteFixed` operations. The kernel pins the pages and keeps them until the
+    /// ring closes; a second registration on the same ring is refused (`EBUSY`).
+    ///
+    /// # Safety
+    /// Every region must stay valid, and its pages must stay where they are, until the ring is
+    /// dropped and every operation using it has completed.
+    pub(crate) unsafe fn register_buffers(&self, iovs: &[libc::iovec]) -> io::Result<()> {
+        let count = u32::try_from(iovs.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "too many buffers to register")
+        })?;
+        // SAFETY: the opcode reads `count` iovecs at the pointer, which `iovs` holds; the caller
+        // keeps the regions they name valid.
+        unsafe { self.register(IORING_REGISTER_BUFFERS, iovs.as_ptr().cast(), count) }?;
+        Ok(())
     }
 
     /// Asks the kernel which opcodes it implements.

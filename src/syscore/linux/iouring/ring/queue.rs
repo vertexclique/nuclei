@@ -23,7 +23,7 @@ use super::{
 
 /// The submission queue has no free slot; submit and try again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SqFull;
+pub struct SqFull;
 
 impl fmt::Display for SqFull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -32,6 +32,27 @@ impl fmt::Display for SqFull {
 }
 
 impl Error for SqFull {}
+
+/// Why a 128-byte entry was not queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Push128Error {
+    /// The submission queue has no free slot; submit and try again. Nothing was queued.
+    SqFull,
+    /// The ring was made with 64-byte slots, which cannot hold a 128-byte entry. Nothing was queued.
+    NotSqe128,
+}
+
+impl fmt::Display for Push128Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SqFull => SqFull.fmt(f),
+            Self::NotSqe128 => f.write_str("the ring was not made with 128-byte entries"),
+        }
+    }
+}
+
+impl Error for Push128Error {}
 
 /// Producer side of the submission ring.
 #[derive(Debug)]
@@ -42,6 +63,9 @@ pub(crate) struct Sq {
     sqes: *mut IoUringSqe,
     mask: u32,
     entries: u32,
+    /// Distance between two slots of the SQE array, in 64-byte entries: 1, or 2 for a ring made
+    /// with `IORING_SETUP_SQE128`.
+    step: usize,
     /// Tail as this thread sees it: the slot the next push fills. Equal to the kernel-visible
     /// tail after every [`Sq::publish`].
     tail: u32,
@@ -52,7 +76,8 @@ impl Sq {
     ///
     /// # Safety
     /// `ring` must be the base of a live ring mapping whose layout `off` describes, and `sqes`
-    /// the base of the live SQE array of `entries` slots (a power of two). Both mappings must
+    /// the base of the live SQE array of `entries` slots (a power of two), each 128 bytes when
+    /// `wide` (a ring made with `IORING_SETUP_SQE128`) and 64 bytes otherwise. Both mappings must
     /// outlive the returned value. When `off.array` is non-zero the index array is filled with
     /// the identity map, so the caller must not share it with another writer.
     pub(crate) unsafe fn new(
@@ -61,6 +86,7 @@ impl Sq {
         sqes: *mut IoUringSqe,
         entries: u32,
         has_array: bool,
+        wide: bool,
     ) -> Self {
         let at = |o: u32| -> *const AtomicU32 {
             // SAFETY: the caller guarantees `o` is an offset inside the live ring mapping.
@@ -81,6 +107,7 @@ impl Sq {
             sqes,
             mask: entries - 1,
             entries,
+            step: if wide { 2 } else { 1 },
             // SAFETY: `ktail` points into the live mapping.
             // Relaxed: the ring is fresh, no other thread or kernel writer exists yet.
             tail: unsafe { &*ktail }.load(Ordering::Relaxed),
@@ -97,6 +124,13 @@ impl Sq {
         unsafe { &*self.kflags }
     }
 
+    /// The slot of the SQE array that queue position `at` maps to. The pointer is in bounds of
+    /// the array: `at & mask` is below `entries` and a slot spans `step` 64-byte entries.
+    fn slot(&self, at: u32) -> *mut IoUringSqe {
+        // SAFETY: the offset is below `entries * step` entries, inside the live SQE mapping.
+        unsafe { self.sqes.add((at & self.mask) as usize * self.step) }
+    }
+
     /// Entries pushed since the kernel last consumed any (includes unpublished ones).
     pub(crate) fn ready(&self) -> u32 {
         // Acquire: pairs with the kernel's release store of head, so a slot it freed is no longer read.
@@ -111,7 +145,7 @@ impl Sq {
         for at in 0..self.tail.wrapping_sub(head) {
             // SAFETY: the slot is inside the SQE array and the kernel has not consumed it, so this
             // thread's own write of it is the last.
-            f(unsafe { (*self.sqes.add((head.wrapping_add(at) & self.mask) as usize)).user_data });
+            f(unsafe { (*self.slot(head.wrapping_add(at))).user_data });
         }
     }
 
@@ -127,7 +161,32 @@ impl Sq {
         }
         // SAFETY: `tail & mask` is below `entries`, inside the SQE array, and the free-slot check
         // above says the kernel has finished reading that slot.
-        unsafe { ptr::write(self.sqes.add((self.tail & self.mask) as usize), sqe.0) };
+        unsafe { ptr::write(self.slot(self.tail), sqe.0) };
+        self.tail = self.tail.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Copies a 128-byte entry, `head` and the 64 bytes after it, into the next slot; only a ring
+    /// made with 128-byte slots takes one. Nothing is queued on an error.
+    pub(crate) fn push_wide(
+        &mut self,
+        head: &IoUringSqe,
+        tail: &[u8; 64],
+    ) -> Result<(), Push128Error> {
+        if self.step != 2 {
+            return Err(Push128Error::NotSqe128);
+        }
+        if self.ready() >= self.entries {
+            return Err(Push128Error::SqFull);
+        }
+        let slot = self.slot(self.tail);
+        // SAFETY: with 128-byte slots the slot spans two 64-byte entries, the second of which
+        // `tail` fills byte for byte, and the free-slot check above says the kernel has finished
+        // reading that slot.
+        unsafe {
+            ptr::write(slot, *head);
+            ptr::copy_nonoverlapping(tail.as_ptr(), slot.add(1).cast::<u8>(), tail.len());
+        }
         self.tail = self.tail.wrapping_add(1);
         Ok(())
     }
@@ -176,6 +235,9 @@ pub(crate) struct Cq {
     kdropped: *const AtomicU32,
     cqes: *const IoUringCqe,
     mask: u32,
+    /// Distance between two slots of the CQE array, in 16-byte entries: 1, or 2 for a ring made
+    /// with `IORING_SETUP_CQE32`.
+    step: usize,
 }
 
 impl Cq {
@@ -183,8 +245,14 @@ impl Cq {
     ///
     /// # Safety
     /// `ring` must be the base of a live ring mapping whose layout `off` describes, with
-    /// `entries` completion slots (a power of two); the mapping must outlive the returned value.
-    pub(crate) unsafe fn new(ring: *mut u8, off: &IoCqringOffsets, entries: u32) -> Self {
+    /// `entries` completion slots (a power of two), each 32 bytes when `wide` (a ring made with
+    /// `IORING_SETUP_CQE32`) and 16 bytes otherwise; the mapping must outlive the returned value.
+    pub(crate) unsafe fn new(
+        ring: *mut u8,
+        off: &IoCqringOffsets,
+        entries: u32,
+        wide: bool,
+    ) -> Self {
         let at = |o: u32| -> *const AtomicU32 {
             // SAFETY: the caller guarantees `o` is an offset inside the live ring mapping.
             unsafe { ring.add(o as usize) }.cast::<AtomicU32>()
@@ -196,7 +264,15 @@ impl Cq {
             // SAFETY: `cqes` is an offset inside the live ring mapping.
             cqes: unsafe { ring.add(off.cqes as usize) }.cast::<IoUringCqe>(),
             mask: entries - 1,
+            step: if wide { 2 } else { 1 },
         }
+    }
+
+    /// The slot of the CQE array that queue position `at` maps to. The pointer is in bounds of
+    /// the array: `at & mask` is below `entries` and a slot spans `step` 16-byte entries.
+    fn slot(&self, at: u32) -> *const IoUringCqe {
+        // SAFETY: the offset is below `entries * step` entries, inside the live CQE mapping.
+        unsafe { self.cqes.add((at & self.mask) as usize * self.step) }
     }
 
     /// The kernel's count of completions it dropped, wrapping, since the ring was made: the ones
@@ -245,7 +321,7 @@ impl Iterator for Completions<'_> {
         // SAFETY: `head & mask` is inside the CQE array, and the slot lies between the head and
         // the acquired tail, so the kernel has finished writing it and will not touch it until
         // we release the head.
-        let cqe = unsafe { ptr::read(self.cq.cqes.add((self.head & self.cq.mask) as usize)) };
+        let cqe = unsafe { ptr::read(self.cq.slot(self.head)) };
         self.head = self.head.wrapping_add(1);
         Some(cqe)
     }
@@ -253,6 +329,25 @@ impl Iterator for Completions<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.tail.wrapping_sub(self.head) as usize;
         (n, Some(n))
+    }
+}
+
+impl Completions<'_> {
+    /// The next completion with the 16 bytes after it that a ring made with `IORING_SETUP_CQE32`
+    /// carries; `[0, 0]` on any other ring.
+    pub(crate) fn next_wide(&mut self) -> Option<(IoUringCqe, [u64; 2])> {
+        if self.head == self.tail {
+            return None;
+        }
+        let big = if self.cq.step == 2 {
+            // SAFETY: with 32-byte slots the slot spans two 16-byte entries, the second of which
+            // the kernel has finished writing (the slot lies between head and the acquired tail);
+            // the array is 8-byte aligned, as `[u64; 2]` needs.
+            unsafe { ptr::read(self.cq.slot(self.head).add(1).cast::<[u64; 2]>()) }
+        } else {
+            [0, 0]
+        };
+        self.next().map(|cqe| (cqe, big))
     }
 }
 

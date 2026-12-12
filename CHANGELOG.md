@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.10
+
+### Added
+
+- **A program that owns a thread can drive an io_uring ring itself, with no executor.**
+  `nuclei::uring` (Linux, feature `iouring`) has `LocalRing`, a synchronous ring that belongs to
+  the thread that made it: `push` queues an `Entry`, one `submit_and_wait` hands every queued
+  entry to the kernel and waits for the completions, and `completions` reads them in place. No
+  runtime is started or needed, no task or park is involved, and after `new` no call allocates
+  or takes a lock. `Entry` builds a positional `read` or `write`, a vectored `readv`, an `fsync`
+  or `fdatasync`, and `read_fixed` and `write_fixed` into buffers registered once with
+  `register_buffers`. `push` is `unsafe`: each push is an operation, and the memory it names
+  must stay valid until its completion is taken. A full queue answers `SqFull` and nothing
+  queued is lost. `in_flight` counts the operations whose completion is not yet taken,
+  `completion_entries` and `completions_dropped` say how much room the completion queue has and
+  whether the kernel lost any.
+- **A ring can take 128-byte entries, for `IORING_OP_URING_CMD`.** `LocalRingConfig::new(n)
+  .sqe128(true)` makes the ring with `IORING_SETUP_SQE128`, and `push128` queues an `Entry128`,
+  whose `uring_cmd` carries a command of 80 bytes to the driver behind a descriptor. A ring
+  made without `sqe128` refuses `push128`, and a kernel without 128-byte entries refuses the
+  ring with an error of kind `Unsupported`. The runtime's own rings are made as before.
+- **A ring can give 32-byte completions, for drivers that answer with more than a result.**
+  `.cqe32(true)` makes the ring with `IORING_SETUP_CQE32`, and `Completion::big_cqe` reads the
+  extra 16 bytes (`[0, 0]` on a ring made without it). A driver that needs both 128-byte entries
+  and 32-byte completions, as NVMe passthrough does, gets a ring made with `sqe128` and
+  `cqe32`; a kernel without 32-byte completions refuses the ring with an error of kind
+  `Unsupported`.
+
+### Changed
+
+- Moves to kovan 0.2.6, the current release of kovan, kovan-channel, kovan-map and kovan-queue.
+
 ## 0.5.9
 
 ### Fixed

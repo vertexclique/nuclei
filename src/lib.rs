@@ -34,6 +34,8 @@
 //!   cancellation tokens, for any executor; [`sync::local`], their cheaper
 //!   twins for the tasks of one shard; and [`sync::mesh`], channels between
 //!   every pair of a set of parties.
+//! - `uring` (Linux, with the `iouring` feature): a synchronous io_uring ring for a caller
+//!   that owns a thread and drives it itself, with no executor.
 //! - [`process`] and [`signal`]: child processes, signals and console events.
 //! - [`stats()`]: a snapshot of what every shard is doing, with poll times
 //!   when recorded and, with the `io-stats` feature, its IO counts and
@@ -130,6 +132,9 @@ mod syscore {
 #[cfg(test)]
 mod alone;
 mod coop;
+/// A synchronous io_uring ring that belongs to the thread that made it, with no executor.
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "iouring"))]
+pub mod uring;
 mod join_set;
 #[doc(hidden)]
 pub mod macros;
