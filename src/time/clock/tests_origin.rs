@@ -5,9 +5,9 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use super::{field_of, nanos, shown_parts, system_nanos};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::{monotonic, reading_of};
-use super::{field_of, nanos, shown_parts, system_nanos};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
@@ -75,7 +75,10 @@ fn a_name_is_matched_as_a_whole_field_name() {
     assert_eq!(field_of("Instant { xsecs: 12 }", "secs:"), None);
     assert_eq!(field_of("Instant { xnanos: 5 }", "nanos:"), None);
     assert_eq!(shown_parts("Instant { tv_secs: 12, nanos: 5 }"), None);
-    assert_eq!(field_of("Instant { xsecs: 1, secs: 12 }", "secs:"), Some(12));
+    assert_eq!(
+        field_of("Instant { xsecs: 1, secs: 12 }", "secs:"),
+        Some(12)
+    );
 }
 
 #[test]
@@ -88,7 +91,10 @@ fn a_negative_value_is_not_read() {
 #[test]
 fn a_field_with_no_digit_does_not_take_the_next_fields_digits() {
     assert_eq!(shown_parts("Instant { secs: x, nanos: 345 }"), None);
-    assert_eq!(shown_parts("Instant { secs: 12, nanos: Nanoseconds() }"), None);
+    assert_eq!(
+        shown_parts("Instant { secs: 12, nanos: Nanoseconds() }"),
+        None
+    );
     assert_eq!(field_of("Instant { secs: , nanos: 345 }", "secs:"), None);
 }
 
