@@ -131,25 +131,51 @@ fn monotonic() -> Option<u64> {
 /// itself (an instant taken between two readings lies between them, its
 /// reading being `at`'s plus std's own exact difference of the two). `None`
 /// where any of that does not hold: every reading then goes through std.
+/// The form is read under either naming std has used (see [`shown_parts`]).
 fn reading_of(at: Instant) -> Option<u64> {
     let shown = format!("{at:?}");
-    let field = |name: &str| -> Option<u64> {
-        let from = shown.find(name)? + name.len();
-        let digits = shown[from..].trim_start_matches(' ');
-        let end = digits
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(digits.len());
-        digits[..end].parse().ok()
-    };
-    let reading = field("tv_sec:")?
-        .checked_mul(1_000_000_000)?
-        .checked_add(field("tv_nsec:")?)?;
+    let (secs, nanos) = shown_parts(&shown)?;
+    let reading = secs.checked_mul(1_000_000_000)?.checked_add(nanos)?;
     let before = monotonic()?;
     let probe = Instant::now();
     let after = monotonic()?;
     let since = u64::try_from(probe.checked_duration_since(at)?.as_nanos()).ok()?;
     let probe = reading.checked_add(since)?;
     (before <= probe && probe <= after).then_some(reading)
+}
+
+/// The seconds and nanoseconds an instant's `Debug` form `shown` holds, under
+/// the names `tv_sec:` and `tv_nsec:` or `secs:` and `nanos:`; the nanoseconds
+/// must be below a second. `None` for any other form.
+fn shown_parts(shown: &str) -> Option<(u64, u64)> {
+    let pair = |secs: &str, nanos: &str| Some((field_of(shown, secs)?, field_of(shown, nanos)?));
+    let (secs, nanos) = pair("tv_sec:", "tv_nsec:").or_else(|| pair("secs:", "nanos:"))?;
+    (nanos < 1_000_000_000).then_some((secs, nanos))
+}
+
+/// The number after the field name `name` (which ends in `:`) in `shown`: the
+/// first run of digits before the field ends at a `,` or a `}`, so a value a
+/// wrapper prints as `Nanoseconds(5)` reads 5. `name` matches only whole: not
+/// after a letter, a digit or `_`. `None` for a `-` before the digits, no
+/// digit in the field, or a value past 64 bits.
+fn field_of(shown: &str, name: &str) -> Option<u64> {
+    let (at, _) = shown.match_indices(name).find(|&(at, _)| {
+        shown[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })?;
+    let field = &shown[at + name.len()..];
+    let field = &field[..field.find([',', '}']).unwrap_or(field.len())];
+    let start = field.find(|c: char| c.is_ascii_digit())?;
+    if field[..start].contains('-') {
+        return None;
+    }
+    let digits = &field[start..];
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok()
 }
 
 /// A runtime's clock.

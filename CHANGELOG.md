@@ -28,6 +28,15 @@
   `cqe32`; a kernel without 32-byte completions refuses the ring with an error of kind
   `Unsupported`.
 
+### Fixed
+
+- **The timers' clock keeps reading the system clock directly on the newest standard library.**
+  The runtime learns which reading of the monotonic clock its origin is from the seconds and
+  nanoseconds an instant prints, and the newest standard library prints them under other names
+  (`secs` and `nanos`). Both namings are read now, and the result
+  is still checked against the clock itself. On a form it does not know, the clock is read
+  through std's instants, as before.
+
 ### Changed
 
 - Moves to kovan 0.2.6, the current release of kovan, kovan-channel, kovan-map and kovan-queue.
