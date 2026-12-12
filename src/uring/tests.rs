@@ -56,7 +56,10 @@ fn fixed_entries_carry_the_buffer_index_and_the_full_width_fields() {
     );
     let (r, w) = (read.0.raw(), write.0.raw());
     assert_eq!(r.opcode, 4, "IORING_OP_READ_FIXED");
-    assert_eq!((r.fd, r.off, r.len, r.buf_index), (5, at, u32::MAX, u16::MAX));
+    assert_eq!(
+        (r.fd, r.off, r.len, r.buf_index),
+        (5, at, u32::MAX, u16::MAX)
+    );
     assert_eq!(r.addr, buf.expose_provenance() as u64);
     assert_eq!(w.opcode, 5, "IORING_OP_WRITE_FIXED");
     assert_eq!((w.fd, w.off, w.len, w.buf_index), (6, u64::MAX, 4096, 3));

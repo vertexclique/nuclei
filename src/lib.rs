@@ -132,9 +132,6 @@ mod syscore {
 #[cfg(test)]
 mod alone;
 mod coop;
-/// A synchronous io_uring ring that belongs to the thread that made it, with no executor.
-#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "iouring"))]
-pub mod uring;
 mod join_set;
 #[doc(hidden)]
 pub mod macros;
@@ -143,6 +140,9 @@ pub mod task;
 mod task_local;
 /// Time: sleeping, timeouts and intervals on the shard's timer wheel.
 pub mod time;
+/// A synchronous io_uring ring that belongs to the thread that made it, with no executor.
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "iouring"))]
+pub mod uring;
 
 #[cfg(not(any(
     target_os = "linux",     // epoll, iouring

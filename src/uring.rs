@@ -56,7 +56,7 @@ use std::{
 
 pub use crate::syscore::linux::iouring::ring::queue::{Push128Error, SqFull};
 use crate::syscore::linux::iouring::ring::{
-    Completions, IoUringCqe, IoUringSqe, Opcode, Ring, RingConfig, Sqe,
+    Completions, IoUringCqe, IoUringSqe, Opcode, Ring, RingConfig, Sqe, queue::Wide,
 };
 
 #[cfg(test)]
@@ -107,7 +107,7 @@ impl LocalRingConfig {
 /// an operation that has not completed.
 #[derive(Debug)]
 pub struct LocalRing {
-    ring: Ring,
+    ring: Ring<Wide>,
     in_flight: u32,
 }
 
@@ -118,7 +118,7 @@ impl LocalRing {
     /// ring needs, or (with `sqe128` or `cqe32`) has no 128-byte entries or 32-byte completions,
     /// and with `ErrorKind::InvalidInput` when `entries` is zero.
     pub fn new(cfg: &LocalRingConfig) -> io::Result<Self> {
-        Ring::new(&RingConfig {
+        Ring::<Wide>::new_strided(&RingConfig {
             sqe128: cfg.sqe128,
             cqe32: cfg.cqe32,
             ..RingConfig::new(cfg.entries)
@@ -228,7 +228,7 @@ impl LocalRing {
 /// The completions of one [`LocalRing::completions`] call; each one yielded leaves the count of
 /// operations in flight.
 struct Reaped<'a> {
-    done: Completions<'a>,
+    done: Completions<'a, Wide>,
     in_flight: &'a mut u32,
 }
 

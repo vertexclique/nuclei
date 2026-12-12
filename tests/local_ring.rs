@@ -115,7 +115,10 @@ fn collect(ring: &mut LocalRing, n: usize) -> (usize, Vec<Completion>) {
             return (took, done);
         }
     }
-    panic!("{} of {n} completions after {MAX_ROUNDS} rounds", done.len());
+    panic!(
+        "{} of {n} completions after {MAX_ROUNDS} rounds",
+        done.len()
+    );
 }
 
 /// Submits what is queued and waits for `n` completions, as `(user_data, result)` sorted by
@@ -158,7 +161,11 @@ fn fill_to_full_and_drain(ring: &mut LocalRing, file: &Temp, laps: usize) {
 
         let done = reap(ring, n);
         let ids: Vec<u64> = done.iter().map(|d| d.0).collect();
-        assert_eq!(ids, (0..n as u64).collect::<Vec<_>>(), "lap {lap}: one each");
+        assert_eq!(
+            ids,
+            (0..n as u64).collect::<Vec<_>>(),
+            "lap {lap}: one each"
+        );
         assert!(done.iter().all(|d| d.1 == 1), "lap {lap}: {done:?}");
         for (i, b) in slots.iter().enumerate() {
             assert_eq!(*b, byte(i % 256), "lap {lap}: slot {i}");
@@ -330,7 +337,11 @@ fn a_full_queue_answers_sq_full_and_loses_nothing_at_any_size() {
             let Some(mut ring) = ring(entries, sqe128) else {
                 continue;
             };
-            assert!(ring.entries().is_power_of_two(), "{entries}: {}", ring.entries());
+            assert!(
+                ring.entries().is_power_of_two(),
+                "{entries}: {}",
+                ring.entries()
+            );
             assert!(entries == u32::MAX || ring.entries() >= entries);
             fill_to_full_and_drain(&mut ring, &file, 3);
         }
@@ -399,8 +410,8 @@ fn a_128_byte_ring_mixes_both_entry_sizes_across_many_wraps() {
                 // SAFETY: the slot lies inside `slots`, untouched until the completions are taken.
                 unsafe { ring.push(&e) }.expect("room");
             } else {
-                let e = Entry128::uring_cmd(file.fd(), lap as u32, [i as u8; 80])
-                    .user_data(i as u64);
+                let e =
+                    Entry128::uring_cmd(file.fd(), lap as u32, [i as u8; 80]).user_data(i as u64);
                 // SAFETY: the command holds no addresses.
                 unsafe { ring.push128(&e) }.expect("room");
             }
@@ -529,8 +540,16 @@ fn a_read_past_the_end_of_a_file_completes_short_with_the_true_count() {
         ring.push(&b).expect("room");
     }
     assert_eq!(reap(&mut ring, 2), [(1, 56), (2, 0)]);
-    assert!(short[..56].iter().enumerate().all(|(i, b)| *b == byte(200 + i)));
-    assert!(short[56..].iter().all(|b| *b == 0), "nothing past the count was written");
+    assert!(
+        short[..56]
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == byte(200 + i))
+    );
+    assert!(
+        short[56..].iter().all(|b| *b == 0),
+        "nothing past the count was written"
+    );
     assert!(none.iter().all(|b| *b == 0));
     assert_no_runtime();
 }
@@ -606,7 +625,11 @@ fn in_flight_counts_up_on_push_and_down_on_each_completion() {
         assert_eq!(ring.in_flight(), i as u32 + 1);
     }
     assert_eq!(ring.submit_and_wait(3).expect("enter"), 3);
-    assert_eq!(ring.in_flight(), 3, "a completion not yet taken is still in flight");
+    assert_eq!(
+        ring.in_flight(),
+        3,
+        "a completion not yet taken is still in flight"
+    );
     {
         let mut it = ring.completions();
         assert!(it.next().is_some());

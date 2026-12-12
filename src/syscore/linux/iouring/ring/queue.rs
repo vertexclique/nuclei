@@ -6,6 +6,12 @@
 //! yields copies of the entries and releases the head when the iterator is dropped. Both hold
 //! raw pointers into mappings owned by the [`Ring`](super::Ring) that built them and must not
 //! outlive it.
+//!
+//! Both are generic over a [`Stride`], the distance between two slots of their array. [`Narrow`]
+//! is the layout of a plain ring and is a zero-sized type whose step is the constant 1, so the
+//! runtime's own rings (`Sq`, `Cq` and [`Completions`] with the default parameter) compile to
+//! the code of a ring that has no stride at all. [`Wide`] carries its step as a value, for the
+//! rings made with 128-byte entries or 32-byte completions.
 
 use std::{
     error::Error,
@@ -54,30 +60,69 @@ impl fmt::Display for Push128Error {
 
 impl Error for Push128Error {}
 
+/// The distance between two slots of a queue array, in entries of the plain layout (64-byte
+/// submission entries, 16-byte completions): 1 for a plain ring, 2 for a wide one.
+pub(crate) trait Stride: Copy + fmt::Debug {
+    /// The stride of a ring whose slots are `wide`, or `None` when this type cannot describe one.
+    fn for_slots(wide: bool) -> Option<Self>;
+
+    /// Plain entries from one slot to the next.
+    fn step(self) -> usize;
+}
+
+/// The stride of a plain ring: zero-sized, and its step is the constant 1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Narrow;
+
+impl Stride for Narrow {
+    fn for_slots(wide: bool) -> Option<Self> {
+        (!wide).then_some(Narrow)
+    }
+
+    #[inline(always)]
+    fn step(self) -> usize {
+        1
+    }
+}
+
+/// The stride of a ring that may be wide: 1 or 2, held as a value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wide(usize);
+
+impl Stride for Wide {
+    fn for_slots(wide: bool) -> Option<Self> {
+        Some(Wide(if wide { 2 } else { 1 }))
+    }
+
+    #[inline(always)]
+    fn step(self) -> usize {
+        self.0
+    }
+}
+
 /// Producer side of the submission ring.
 #[derive(Debug)]
-pub(crate) struct Sq {
+pub(crate) struct Sq<S: Stride = Narrow> {
     khead: *const AtomicU32,
     ktail: *const AtomicU32,
     kflags: *const AtomicU32,
     sqes: *mut IoUringSqe,
     mask: u32,
     entries: u32,
-    /// Distance between two slots of the SQE array, in 64-byte entries: 1, or 2 for a ring made
-    /// with `IORING_SETUP_SQE128`.
-    step: usize,
+    /// Distance between two slots of the SQE array, in 64-byte entries.
+    step: S,
     /// Tail as this thread sees it: the slot the next push fills. Equal to the kernel-visible
     /// tail after every [`Sq::publish`].
     tail: u32,
 }
 
-impl Sq {
+impl<S: Stride> Sq<S> {
     /// Builds the view over a mapped submission ring.
     ///
     /// # Safety
     /// `ring` must be the base of a live ring mapping whose layout `off` describes, and `sqes`
-    /// the base of the live SQE array of `entries` slots (a power of two), each 128 bytes when
-    /// `wide` (a ring made with `IORING_SETUP_SQE128`) and 64 bytes otherwise. Both mappings must
+    /// the base of the live SQE array of `entries` slots (a power of two), each `step` 64-byte
+    /// entries long (2 for a ring made with `IORING_SETUP_SQE128`). Both mappings must
     /// outlive the returned value. When `off.array` is non-zero the index array is filled with
     /// the identity map, so the caller must not share it with another writer.
     pub(crate) unsafe fn new(
@@ -86,7 +131,7 @@ impl Sq {
         sqes: *mut IoUringSqe,
         entries: u32,
         has_array: bool,
-        wide: bool,
+        step: S,
     ) -> Self {
         let at = |o: u32| -> *const AtomicU32 {
             // SAFETY: the caller guarantees `o` is an offset inside the live ring mapping.
@@ -107,7 +152,7 @@ impl Sq {
             sqes,
             mask: entries - 1,
             entries,
-            step: if wide { 2 } else { 1 },
+            step,
             // SAFETY: `ktail` points into the live mapping.
             // Relaxed: the ring is fresh, no other thread or kernel writer exists yet.
             tail: unsafe { &*ktail }.load(Ordering::Relaxed),
@@ -128,7 +173,7 @@ impl Sq {
     /// the array: `at & mask` is below `entries` and a slot spans `step` 64-byte entries.
     fn slot(&self, at: u32) -> *mut IoUringSqe {
         // SAFETY: the offset is below `entries * step` entries, inside the live SQE mapping.
-        unsafe { self.sqes.add((at & self.mask) as usize * self.step) }
+        unsafe { self.sqes.add((at & self.mask) as usize * self.step.step()) }
     }
 
     /// Entries pushed since the kernel last consumed any (includes unpublished ones).
@@ -162,31 +207,6 @@ impl Sq {
         // SAFETY: `tail & mask` is below `entries`, inside the SQE array, and the free-slot check
         // above says the kernel has finished reading that slot.
         unsafe { ptr::write(self.slot(self.tail), sqe.0) };
-        self.tail = self.tail.wrapping_add(1);
-        Ok(())
-    }
-
-    /// Copies a 128-byte entry, `head` and the 64 bytes after it, into the next slot; only a ring
-    /// made with 128-byte slots takes one. Nothing is queued on an error.
-    pub(crate) fn push_wide(
-        &mut self,
-        head: &IoUringSqe,
-        tail: &[u8; 64],
-    ) -> Result<(), Push128Error> {
-        if self.step != 2 {
-            return Err(Push128Error::NotSqe128);
-        }
-        if self.ready() >= self.entries {
-            return Err(Push128Error::SqFull);
-        }
-        let slot = self.slot(self.tail);
-        // SAFETY: with 128-byte slots the slot spans two 64-byte entries, the second of which
-        // `tail` fills byte for byte, and the free-slot check above says the kernel has finished
-        // reading that slot.
-        unsafe {
-            ptr::write(slot, *head);
-            ptr::copy_nonoverlapping(tail.as_ptr(), slot.add(1).cast::<u8>(), tail.len());
-        }
         self.tail = self.tail.wrapping_add(1);
         Ok(())
     }
@@ -227,32 +247,53 @@ impl Sq {
     }
 }
 
+impl Sq<Wide> {
+    /// Copies a 128-byte entry, `head` and the 64 bytes after it, into the next slot; only a ring
+    /// made with 128-byte slots takes one. Nothing is queued on an error.
+    pub(crate) fn push_wide(
+        &mut self,
+        head: &IoUringSqe,
+        tail: &[u8; 64],
+    ) -> Result<(), Push128Error> {
+        if self.step.0 != 2 {
+            return Err(Push128Error::NotSqe128);
+        }
+        if self.ready() >= self.entries {
+            return Err(Push128Error::SqFull);
+        }
+        let slot = self.slot(self.tail);
+        // SAFETY: with 128-byte slots the slot spans two 64-byte entries, the second of which
+        // `tail` fills byte for byte, and the free-slot check above says the kernel has finished
+        // reading that slot.
+        unsafe {
+            ptr::write(slot, *head);
+            ptr::copy_nonoverlapping(tail.as_ptr(), slot.add(1).cast::<u8>(), tail.len());
+        }
+        self.tail = self.tail.wrapping_add(1);
+        Ok(())
+    }
+}
+
 /// Consumer side of the completion ring.
 #[derive(Debug)]
-pub(crate) struct Cq {
+pub(crate) struct Cq<S: Stride = Narrow> {
     khead: *const AtomicU32,
     ktail: *const AtomicU32,
     kdropped: *const AtomicU32,
     cqes: *const IoUringCqe,
     mask: u32,
-    /// Distance between two slots of the CQE array, in 16-byte entries: 1, or 2 for a ring made
-    /// with `IORING_SETUP_CQE32`.
-    step: usize,
+    /// Distance between two slots of the CQE array, in 16-byte entries.
+    step: S,
 }
 
-impl Cq {
+impl<S: Stride> Cq<S> {
     /// Builds the view over a mapped completion ring.
     ///
     /// # Safety
     /// `ring` must be the base of a live ring mapping whose layout `off` describes, with
-    /// `entries` completion slots (a power of two), each 32 bytes when `wide` (a ring made with
-    /// `IORING_SETUP_CQE32`) and 16 bytes otherwise; the mapping must outlive the returned value.
-    pub(crate) unsafe fn new(
-        ring: *mut u8,
-        off: &IoCqringOffsets,
-        entries: u32,
-        wide: bool,
-    ) -> Self {
+    /// `entries` completion slots (a power of two), each `step` 16-byte entries long (2 for a
+    /// ring made with `IORING_SETUP_CQE32`); the mapping must outlive the returned value.
+    pub(crate) unsafe fn new(ring: *mut u8, off: &IoCqringOffsets, entries: u32, step: S) -> Self {
         let at = |o: u32| -> *const AtomicU32 {
             // SAFETY: the caller guarantees `o` is an offset inside the live ring mapping.
             unsafe { ring.add(o as usize) }.cast::<AtomicU32>()
@@ -264,7 +305,7 @@ impl Cq {
             // SAFETY: `cqes` is an offset inside the live ring mapping.
             cqes: unsafe { ring.add(off.cqes as usize) }.cast::<IoUringCqe>(),
             mask: entries - 1,
-            step: if wide { 2 } else { 1 },
+            step,
         }
     }
 
@@ -272,7 +313,7 @@ impl Cq {
     /// the array: `at & mask` is below `entries` and a slot spans `step` 16-byte entries.
     fn slot(&self, at: u32) -> *const IoUringCqe {
         // SAFETY: the offset is below `entries * step` entries, inside the live CQE mapping.
-        unsafe { self.cqes.add((at & self.mask) as usize * self.step) }
+        unsafe { self.cqes.add((at & self.mask) as usize * self.step.step()) }
     }
 
     /// The kernel's count of completions it dropped, wrapping, since the ring was made: the ones
@@ -286,7 +327,7 @@ impl Cq {
     /// Drains the completions that have arrived. The tail is read once, with acquire, so entries
     /// that land during iteration wait for the next call. Dropping the iterator, finished or
     /// not, returns the consumed slots to the kernel with a release store of the head.
-    pub(crate) fn completions(&mut self) -> Completions<'_> {
+    pub(crate) fn completions(&mut self) -> Completions<'_, S> {
         // SAFETY: both pointers point into the ring mapping, which outlives `self` (see `new`).
         let (khead, ktail) = unsafe { (&*self.khead, &*self.ktail) };
         // Relaxed: this thread is the only writer of head.
@@ -304,14 +345,14 @@ impl Cq {
 
 /// Iterator over the completions present when [`Cq::completions`] was called.
 #[derive(Debug)]
-pub(crate) struct Completions<'a> {
-    cq: &'a Cq,
+pub(crate) struct Completions<'a, S: Stride = Narrow> {
+    cq: &'a Cq<S>,
     start: u32,
     head: u32,
     tail: u32,
 }
 
-impl Iterator for Completions<'_> {
+impl<S: Stride> Iterator for Completions<'_, S> {
     type Item = IoUringCqe;
 
     fn next(&mut self) -> Option<IoUringCqe> {
@@ -332,14 +373,14 @@ impl Iterator for Completions<'_> {
     }
 }
 
-impl Completions<'_> {
+impl Completions<'_, Wide> {
     /// The next completion with the 16 bytes after it that a ring made with `IORING_SETUP_CQE32`
     /// carries; `[0, 0]` on any other ring.
     pub(crate) fn next_wide(&mut self) -> Option<(IoUringCqe, [u64; 2])> {
         if self.head == self.tail {
             return None;
         }
-        let big = if self.cq.step == 2 {
+        let big = if self.cq.step.0 == 2 {
             // SAFETY: with 32-byte slots the slot spans two 16-byte entries, the second of which
             // the kernel has finished writing (the slot lies between head and the acquired tail);
             // the array is 8-byte aligned, as `[u64; 2]` needs.
@@ -351,9 +392,9 @@ impl Completions<'_> {
     }
 }
 
-impl ExactSizeIterator for Completions<'_> {}
+impl<S: Stride> ExactSizeIterator for Completions<'_, S> {}
 
-impl Drop for Completions<'_> {
+impl<S: Stride> Drop for Completions<'_, S> {
     fn drop(&mut self) {
         if self.head != self.start {
             // SAFETY: `khead` points into the ring mapping, which outlives the `Cq` borrowed here.
