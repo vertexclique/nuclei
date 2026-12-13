@@ -60,7 +60,7 @@
           <a class="btn btn--primary" href="#install">Use Nuclei</a>
           <a class="btn btn--ghost" href="learn/">Learn Nuclei</a>
         </div>
-        <p class="hero__meta"><span>Rust @@RUST_VERSION@@ or later</span><span>Apache-2.0 or MIT</span><a href="https://crates.io/crates/nuclei"><span>@@NUCLEI_VERSION@@ on crates.io</span></a></p>
+        <p class="hero__meta"><span class="hero__since">Since 2020</span><span>Rust @@RUST_VERSION@@ or later</span><span>Apache-2.0 or MIT</span><a href="https://crates.io/crates/nuclei"><span>@@NUCLEI_VERSION@@ on crates.io</span></a></p>
       </div>
 
       <figure class="apparatus" aria-label="Four cores, each running a shard with its own driver">
@@ -78,6 +78,26 @@
           <div class="fact"><dt>No work stealing</dt><dd>A task stays on the shard it was placed on.</dd></div>
         </dl>
       </figure>
+    </section>
+
+    <section class="trust" id="trusted" aria-labelledby="trust-title">
+      <h2 class="trust__title" id="trust-title">Trusted and used by</h2>
+      <div class="trust__window">
+        <div class="trust__track">
+          <ul class="trust__set">
+            <li class="trust__logo" style="--mask: url(media/sap-mono.svg); --h: 2.25rem"><img src="media/sap.svg" alt="SAP" width="80" height="40"></li>
+            <li class="trust__logo" style="--mask: url(media/grover.svg); --h: 2rem"><img src="media/grover.svg" alt="Grover" width="85" height="28"></li>
+            <li class="trust__logo" style="--mask: url(media/source.svg); --h: 1.5rem"><img src="media/source.svg" alt="Source" width="120" height="28"></li>
+            <li class="trust__logo" style="--mask: url(media/scramdb.svg); --h: 1.75rem"><img src="media/scramdb.svg" alt="ScramDB" width="129" height="32"></li>
+          </ul>
+          <ul class="trust__set" aria-hidden="true">
+            <li class="trust__logo" style="--mask: url(media/sap-mono.svg); --h: 2.25rem"><img src="media/sap.svg" alt="" width="80" height="40"></li>
+            <li class="trust__logo" style="--mask: url(media/grover.svg); --h: 2rem"><img src="media/grover.svg" alt="" width="85" height="28"></li>
+            <li class="trust__logo" style="--mask: url(media/source.svg); --h: 1.5rem"><img src="media/source.svg" alt="" width="120" height="28"></li>
+            <li class="trust__logo" style="--mask: url(media/scramdb.svg); --h: 1.75rem"><img src="media/scramdb.svg" alt="" width="129" height="32"></li>
+          </ul>
+        </div>
+      </div>
     </section>
 
     <section class="band" id="interfaces" aria-labelledby="band-title">

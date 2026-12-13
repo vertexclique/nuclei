@@ -120,6 +120,7 @@
   --dur-lane:  5.2s;
   --dur-dots:  9s;
   --dur-drift: 26s;
+  --dur-roll:  40s;
   --stagger:   80ms;
 
   /* Distances of motion. Reduced motion sets every one to zero (motion.css). */

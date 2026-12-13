@@ -551,6 +551,15 @@ a:active {
   background: var(--color-rule-2);
 }
 
+/* How long Nuclei has been going: a line of its own above the facts, with no separator. */
+.hero__since {
+  flex-basis: 100%;
+}
+
+.hero__since + *::before {
+  display: none;
+}
+
 .hero__meta a {
   color: var(--color-ink-2);
   text-decoration: none;
@@ -578,6 +587,10 @@ a:active {
 
   .hero__meta > * + *::before {
     display: none;
+  }
+
+  .hero__since {
+    flex-basis: auto;
   }
 
   .hero__actions {
@@ -784,9 +797,86 @@ a:active {
   }
 }
 
+/* Trusted and used by: the logos roll past in one muted tone, each in its own colours under the
+ * pointer. A logo is drawn as its mask filled with the muted ink; the image itself shows on hover.
+ * Two copies of the set, each at least as wide as the window, roll by one set's width and loop. */
+
+.trust {
+  display: grid;
+  gap: var(--space-md);
+  padding-block: var(--space-lg);
+  border-block-start: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper);
+}
+
+.trust__title {
+  justify-self: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: 400;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.trust__window {
+  overflow: hidden;
+  max-inline-size: var(--page-max);
+  inline-size: 100%;
+  margin-inline: auto;
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+
+.trust__track {
+  display: flex;
+  inline-size: max-content;
+  min-inline-size: 200%;
+}
+
+.trust__set {
+  display: flex;
+  flex: 1 0 auto;
+  justify-content: space-around;
+  align-items: center;
+  gap: var(--space-2xl);
+  padding-inline-end: var(--space-2xl);
+  margin: 0;
+  list-style: none;
+}
+
+.trust__logo {
+  position: relative;
+  display: flex;
+}
+
+.trust__logo img {
+  display: block;
+  block-size: var(--h);
+  inline-size: auto;
+  opacity: 0;
+  transition: opacity var(--dur-short) var(--ease-out);
+}
+
+.trust__logo::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--color-muted);
+  mask: var(--mask) center / contain no-repeat;
+  transition: opacity var(--dur-short) var(--ease-out);
+}
+
+.trust__logo:hover img {
+  opacity: 1;
+}
+
+.trust__logo:hover::before {
+  opacity: 0;
+}
+
 /* Sections */
 
-main > section:not(.hero, .band) {
+main > section:not(.hero, .band, .trust) {
   display: grid;
   gap: var(--space-xl);
   max-inline-size: var(--page-max);

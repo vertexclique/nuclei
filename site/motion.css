@@ -334,6 +334,23 @@
   }
 }
 
+/* The trusted-by logos roll by one set's width and loop; the pointer on the band holds them. */
+@media screen and (prefers-reduced-motion: no-preference) {
+  .trust__track {
+    animation: trust-roll var(--dur-roll) linear infinite;
+  }
+
+  .trust__window:hover .trust__track {
+    animation-play-state: paused;
+  }
+}
+
+@keyframes trust-roll {
+  to {
+    translate: -50% 0;
+  }
+}
+
 /* Scroll reveals. The script marks what starts below the fold reveal-wait, and swaps it for
  * reveal-in as it comes into view; what was in view at load gets reveal-now, which plays only
  * its decorations. Groups stagger by --n, each card's place in its row. */
@@ -512,5 +529,14 @@
   .reveal-wait {
     opacity: 1;
     translate: none;
+  }
+
+  /* At rest the band shows one set, centred. */
+  .trust__track {
+    min-inline-size: 100%;
+  }
+
+  .trust__set[aria-hidden="true"] {
+    display: none;
   }
 }
