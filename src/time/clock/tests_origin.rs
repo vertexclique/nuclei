@@ -7,7 +7,7 @@ use std::time::Instant;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::{monotonic, reading_of};
-use super::{nanos, system_nanos};
+use super::{nanos, shown_reading, system_nanos};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
@@ -37,4 +37,18 @@ fn the_clock_read_directly_agrees_with_std() {
         low <= direct && direct <= high,
         "{low} <= {direct} <= {high}"
     );
+}
+
+#[test]
+fn an_instant_is_read_from_either_debug_form() {
+    assert_eq!(
+        shown_reading("Instant { tv_sec: 258496, tv_nsec: 881849390 }"),
+        Some(258_496_881_849_390)
+    );
+    assert_eq!(
+        shown_reading("Instant { secs: 258523, nanos: 622851887 }"),
+        Some(258_523_622_851_887)
+    );
+    assert_eq!(shown_reading("Instant { t: 12 }"), None);
+    assert_eq!(shown_reading("Instant { secs: 1 }"), None);
 }

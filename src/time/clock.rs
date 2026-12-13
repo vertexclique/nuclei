@@ -132,24 +132,32 @@ fn monotonic() -> Option<u64> {
 /// reading being `at`'s plus std's own exact difference of the two). `None`
 /// where any of that does not hold: every reading then goes through std.
 fn reading_of(at: Instant) -> Option<u64> {
-    let shown = format!("{at:?}");
-    let field = |name: &str| -> Option<u64> {
-        let from = shown.find(name)? + name.len();
-        let digits = shown[from..].trim_start_matches(' ');
-        let end = digits
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(digits.len());
-        digits[..end].parse().ok()
-    };
-    let reading = field("tv_sec:")?
-        .checked_mul(1_000_000_000)?
-        .checked_add(field("tv_nsec:")?)?;
+    let reading = shown_reading(&format!("{at:?}"))?;
     let before = monotonic()?;
     let probe = Instant::now();
     let after = monotonic()?;
     let since = u64::try_from(probe.checked_duration_since(at)?.as_nanos()).ok()?;
     let probe = reading.checked_add(since)?;
     (before <= probe && probe <= after).then_some(reading)
+}
+
+/// The nanoseconds an instant's `Debug` form shows, seconds and nanoseconds
+/// together. std has named the two fields `tv_sec` and `tv_nsec`, and
+/// `secs` and `nanos` since its 2026-12-12 nightly; either is read.
+fn shown_reading(shown: &str) -> Option<u64> {
+    let field = |names: &[&str]| -> Option<u64> {
+        names.iter().find_map(|name| {
+            let from = shown.find(name)? + name.len();
+            let digits = shown[from..].trim_start_matches(' ');
+            let end = digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len());
+            digits[..end].parse().ok()
+        })
+    };
+    field(&["tv_sec:", "secs:"])?
+        .checked_mul(1_000_000_000)?
+        .checked_add(field(&["tv_nsec:", "nanos:"])?)
 }
 
 /// A runtime's clock.

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.10
+
+### Fixed
+
+- **Timers read the monotonic clock directly again on Rust nightly.** On Linux and Android the
+  runtime reads the clock itself instead of going through std's instants, once it has read its
+  origin's clock reading from that instant's `Debug` form and checked it against the clock.
+  Since the 2026-12-12 nightly std shows those fields as `secs` and `nanos`, no longer `tv_sec`
+  and `tv_nsec`, so the reading was not found and every clock read went through std: correct,
+  but slower. Both forms are read now.
+
 ## 0.5.9
 
 ### Fixed
