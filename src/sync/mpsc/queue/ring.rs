@@ -269,18 +269,20 @@ impl<T> Drop for Ring<T> {
     fn drop(&mut self) {
         // Nothing else reaches the queue: every push returned, so every
         // position claimed and not taken holds its value.
-        let head = *self.head.pos.get_mut();
-        let tail = *self.tail.get_mut();
-        for pos in head..tail {
-            let cell = self.cell(pos, false).cast_mut();
-            if cell.is_null() {
-                continue;
-            }
-            // SAFETY: exclusive access.
-            let cell = unsafe { &mut *cell };
-            if *cell.stamp.get_mut() == pos + 1 {
-                // SAFETY: written and not taken: dropped once, here.
-                unsafe { cell.value.get_mut().assume_init_drop() };
+        if core::mem::needs_drop::<T>() {
+            let head = *self.head.pos.get_mut();
+            let tail = *self.tail.get_mut();
+            for pos in head..tail {
+                let cell = self.cell(pos, false).cast_mut();
+                if cell.is_null() {
+                    continue;
+                }
+                // SAFETY: exclusive access.
+                let cell = unsafe { &mut *cell };
+                if *cell.stamp.get_mut() == pos + 1 {
+                    // SAFETY: written and not taken: dropped once, here.
+                    unsafe { cell.value.get_mut().assume_init_drop() };
+                }
             }
         }
         let cells = self.per_segment();

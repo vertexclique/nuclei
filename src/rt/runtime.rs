@@ -523,6 +523,22 @@ fn start_own_shard() -> std::rc::Rc<Shard> {
     }
 }
 
+/// Prepared non-generic target for spawning an unbound task.
+struct SpawnPlan {
+    sched: Sched<false>,
+    /// Worker `Shared` address for direct local queueing when `hooks` is
+    /// `None`; `0` routes through `finish_spawn_slow`.
+    fast_shard: usize,
+    hooks: Option<Arc<super::tuning::TaskHooks>>,
+}
+
+/// Prepared non-generic target for spawning a thread-bound (`spawn_local`) task.
+struct LocalSpawnPlan {
+    sched: Sched<true>,
+    home: *const super::handoff::home::Home,
+    hooks: Option<Arc<super::tuning::TaskHooks>>,
+}
+
 /// Spawns `future` on `inner`.
 #[inline(always)]
 fn spawn_with<F>(inner: &Inner, future: F) -> Task<F::Output>
@@ -530,27 +546,123 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let Some(shard) = inner.workers.place(inner.id, inner.local_margin) else {
-        return spawn_unworked(inner, future);
-    };
-    spawn_on(inner, shard, future)
+    let plan = prepare_spawn_with(inner);
+    spawn_planned(plan, future)
 }
 
-/// Spawns `future` of `inner`, which has no worker to take it, on the spawning thread's shard.
-/// Where that shard's loop serves another runtime (`inner` runs nested on it) the task is a
-/// visitor, polled and dropped with `inner` current (`proofs/tla/nested/Nested.tla`).
-fn spawn_unworked<F>(inner: &Inner, future: F) -> Task<F::Output>
+/// Spawns `future` using an already-prepared [`SpawnPlan`]: the sole
+/// `task::spawn::<F, Sched<false>>` call site for `spawn` / `spawn_with`.
+#[inline(always)]
+fn spawn_planned<F>(plan: SpawnPlan, future: F) -> Task<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let (runnable, task) = task::spawn(future, plan.sched);
+    finish_spawn(plan.fast_shard, plan.hooks, runnable, task.id());
+    task
+}
+
+/// Prepares a [`SpawnPlan`] on the current runtime, keeping the unhooked
+/// worker fast path inline and outlining hooks / default runtime / unworked
+/// runtimes into non-generic code.
+#[inline]
+fn prepare_spawn() -> SpawnPlan {
+    let fast = context::with_runtime(|inner| match inner {
+        Some(inner) if inner.task_hooks.is_none() => inner
+            .workers
+            .place(inner.id, inner.local_margin)
+            .map(|shard| {
+                let addr = Arc::as_ptr(shard) as usize;
+                (Sched::<false>::counted(Arc::clone(shard), None, None), addr)
+            }),
+        _ => None,
+    });
+    match fast {
+        Some((sched, fast_shard)) => SpawnPlan {
+            sched,
+            fast_shard,
+            hooks: None,
+        },
+        None => prepare_spawn_current_slow(),
+    }
+}
+
+/// [`prepare_spawn`] when no unhooked worker runtime is current.
+#[cold]
+#[inline(never)]
+fn prepare_spawn_current_slow() -> SpawnPlan {
+    let inner = current();
+    prepare_spawn_with_slow(&inner)
+}
+
+/// Prepares a [`SpawnPlan`] for `inner`.
+#[inline]
+fn prepare_spawn_with(inner: &Inner) -> SpawnPlan {
+    if inner.task_hooks.is_none()
+        && let Some(shard) = inner.workers.place(inner.id, inner.local_margin)
+    {
+        let fast_shard = Arc::as_ptr(shard) as usize;
+        return SpawnPlan {
+            sched: Sched::<false>::counted(Arc::clone(shard), None, None),
+            fast_shard,
+            hooks: None,
+        };
+    }
+    prepare_spawn_with_slow(inner)
+}
+
+/// [`prepare_spawn_with`] when `inner` has task hooks or no worker to take the
+/// task.
+#[cold]
+#[inline(never)]
+fn prepare_spawn_with_slow(inner: &Inner) -> SpawnPlan {
+    match inner.workers.place(inner.id, inner.local_margin) {
+        Some(shard) => prepare_spawn_on(inner, shard),
+        None => prepare_unworked(inner),
+    }
+}
+
+/// Prepares a [`SpawnPlan`] for `inner`'s worker `shard`.
+fn prepare_spawn_on(inner: &Inner, shard: &Arc<Shared>) -> SpawnPlan {
+    let hooks = inner.task_hooks.clone();
+    let fast_shard = Arc::as_ptr(shard) as usize;
+    SpawnPlan {
+        sched: Sched::<false>::counted(Arc::clone(shard), None, hooks.clone()),
+        fast_shard,
+        hooks,
+    }
+}
+
+/// Prepares a [`SpawnPlan`] for `inner`, which has no worker to take the task:
+/// placed on the spawning thread's shard. Where that shard's loop serves
+/// another runtime (`inner` runs nested on it) the task is a visitor, polled
+/// and dropped with `inner` current (`proofs/tla/nested/Nested.tla`).
+#[cold]
+#[inline(never)]
+fn prepare_unworked(inner: &Inner) -> SpawnPlan {
     let hooks =
         if context::current(|current| current.is_some_and(|shard| shard.serves_other(inner))) {
             Some(visitor_hooks(inner))
         } else {
             context_hooks()
         };
-    spawn_here::<_, false>(future, hooks)
+    let shared = context::current(|current| current.map(|shard| Arc::clone(&shard.shared)))
+        .unwrap_or_else(|| match lost_spawn(false) {
+            Some(lost) => lost,
+            None => Arc::clone(&own_shard().shared),
+        });
+    let sched = match &hooks {
+        Some(visitor) if visitor.visiting.is_some() => {
+            Sched::<false>::visitor(shared, Arc::clone(visitor))
+        }
+        _ => Sched::<false>::counted(shared, None, hooks.clone()),
+    };
+    SpawnPlan {
+        sched,
+        fast_shard: 0,
+        hooks,
+    }
 }
 
 /// The hooks of a visitor of `inner`: its runtime's own, and `inner` to make current around its
@@ -564,6 +676,49 @@ fn visitor_hooks(inner: &Inner) -> Arc<super::tuning::TaskHooks> {
     Arc::new(hooks)
 }
 
+/// Finishes an unbound spawn: queues directly on `fast_shard` when unhooked,
+/// or delegates to the non-generic slow path.
+#[inline(always)]
+fn finish_spawn(
+    fast_shard: usize,
+    hooks: Option<Arc<super::tuning::TaskHooks>>,
+    runnable: task::Runnable,
+    id: task::Id,
+) {
+    if fast_shard != 0 && hooks.is_none() {
+        // As its schedule would, without the turn through the task's table.
+        if let Some(runnable) =
+            super::sched::queue_here_addr(fast_shard, runnable, ScheduleInfo::new(false))
+        {
+            runnable.schedule();
+        }
+        return;
+    }
+    finish_spawn_slow(fast_shard, hooks, runnable, id);
+}
+
+#[cold]
+#[inline(never)]
+fn finish_spawn_slow(
+    fast_shard: usize,
+    hooks: Option<Arc<super::tuning::TaskHooks>>,
+    runnable: task::Runnable,
+    id: task::Id,
+) {
+    if let Some(hooks) = hooks.as_deref() {
+        spawned_with(hooks, id);
+    }
+    if fast_shard != 0 {
+        if let Some(runnable) =
+            super::sched::queue_here_addr(fast_shard, runnable, ScheduleInfo::new(false))
+        {
+            runnable.schedule();
+        }
+    } else {
+        runnable.schedule();
+    }
+}
+
 /// Spawns `future` on `inner`'s worker `shard`.
 #[inline(always)]
 fn spawn_on<F>(inner: &Inner, shard: &Arc<Shared>, future: F) -> Task<F::Output>
@@ -571,17 +726,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let hooks = inner.task_hooks.as_ref();
-    let (runnable, task) = task::spawn(
-        future,
-        Sched::<false>::counted(Arc::clone(shard), None, hooks.cloned()),
-    );
-    spawned(hooks.map(|hooks| &**hooks), &task);
-    // As its schedule would, without the turn through the task's table.
-    if let Some(runnable) = super::sched::queue_here(shard, runnable, ScheduleInfo::new(false)) {
-        runnable.schedule();
-    }
-    task
+    spawn_planned(prepare_spawn_on(inner, shard), future)
 }
 
 /// Calls the spawn hook, if the task's runtime has one, with the name a
@@ -624,95 +769,104 @@ fn lost_spawn(bound: bool) -> Option<Arc<Shared>> {
     context::lost_shared(|lost| lost.map(Arc::clone))
 }
 
-/// Spawns `future` on the shard of the calling thread: the worker it runs,
-/// or the thread's own. `bound`: the future is not `Send` and must stay. A thread whose poll lost
-/// its worker's shard to the monitor spawns a task that is not bound onto that shard.
-fn spawn_here<F, const BOUND: bool>(
-    future: F,
-    hooks: Option<Arc<super::tuning::TaskHooks>>,
-) -> Task<F::Output>
-where
-    F: Future + 'static,
-    F::Output: 'static,
-{
-    let place = |shard: &Shard| {
-        (
-            Arc::clone(&shard.shared),
-            BOUND.then(|| context::home_for(shard)),
-        )
-    };
+/// Prepares a [`LocalSpawnPlan`] on the calling thread's shard (non-generic).
+fn prepare_spawn_local() -> LocalSpawnPlan {
+    let hooks = context_hooks();
+    let place = |shard: &Shard| (Arc::clone(&shard.shared), context::home_for(shard));
     let (shared, home) =
-        context::current(|current| current.map(place)).unwrap_or_else(|| match lost_spawn(BOUND) {
-            Some(lost) => (lost, None),
-            None => place(&own_shard()),
-        });
-    // One schedule type per spawn site, known at compile time: a future spawned bound has no
-    // unbound task code made for it, and the other way round.
-    let at = home.as_ref().map(Arc::as_ptr);
-    let (runnable, task, bound_to) = if BOUND {
-        // SAFETY: the task's schedule sends a woken bound task only to its
-        // home's thread; the future is 'static.
-        let (runnable, task) = unsafe {
-            task::spawn_unchecked(future, Sched::<true>::counted(shared, home, hooks.clone()))
-        };
-        if let Some(at) = at {
-            // SAFETY: `home_for` gives this thread's home, and the new task is on no list.
-            unsafe { (*at).push_task(runnable.links()) };
-        }
-        (runnable, task, at)
-    } else {
-        let sched = match &hooks {
-            Some(visitor) if visitor.visiting.is_some() => {
-                Sched::<false>::visitor(shared, Arc::clone(visitor))
-            }
-            _ => Sched::<false>::counted(shared, None, hooks.clone()),
-        };
-        // SAFETY: the task's schedule sends a woken task of this shard back
-        // to it; the future is 'static, and `Send` (a caller with `BOUND`
-        // false is `spawn`'s, whose future is).
-        let (runnable, task) = unsafe { task::spawn_unchecked(future, sched) };
-        (runnable, task, None)
-    };
-    spawned(hooks.as_deref(), &task);
-    // A bound task as its schedule would queue it, without the turn through
-    // the task's table.
-    let left = match bound_to {
-        Some(home) => {
-            // SAFETY: the task's schedule holds its home while the runnable
-            // lives.
-            let home = unsafe { &*home };
-            super::sched::queue_home_here(home, runnable, ScheduleInfo::new(false))
-        }
-        None => Some(runnable),
-    };
-    if let Some(runnable) = left {
+        context::current(|current| current.map(place)).unwrap_or_else(|| place(&own_shard()));
+    let home_ptr = Arc::as_ptr(&home);
+    let sched = Sched::<true>::counted(shared, Some(home), hooks.clone());
+    LocalSpawnPlan {
+        sched,
+        home: home_ptr,
+        hooks,
+    }
+}
+
+/// Finishes a `spawn_local` after task allocation: links into `home`, fires
+/// any spawn hook, and queues on `home`.
+///
+/// # Safety
+///
+/// `home` is this thread's home, kept alive by `runnable`'s schedule, and the
+/// task is not yet on any list.
+unsafe fn finish_spawn_local(
+    home: *const super::handoff::home::Home,
+    hooks: Option<Arc<super::tuning::TaskHooks>>,
+    runnable: task::Runnable,
+    id: task::Id,
+) {
+    // SAFETY: `home` is this thread's home and the new task is on no list.
+    unsafe { (*home).push_task(runnable.links()) };
+    if let Some(hooks) = hooks.as_deref() {
+        spawned_with(hooks, id);
+    }
+    // SAFETY: the task's schedule holds its home while the runnable lives.
+    let home = unsafe { &*home };
+    if let Some(runnable) = super::sched::queue_home_here(home, runnable, ScheduleInfo::new(false))
+    {
         runnable.schedule();
     }
-    task
 }
 
 /// Runs `future` on the calling thread with `inner` as the runtime `spawn`
 /// uses meanwhile.
 fn block_on_with<F: Future>(inner: &Arc<Inner>, future: F) -> F::Output {
+    // Declared before `slot` so `future` drops while `inner` is still current.
+    let runtime = context::set_runtime(inner);
+    let mut slot = core::pin::pin!(super::shard::run::PollSlot::new(future));
+    block_on_erased(inner, runtime.previous(), slot.as_mut().erased());
+    // SAFETY: `block_on_erased` returns only after `poll` returned `true`.
+    unsafe { slot.as_mut().take_output() }
+}
+
+fn block_on_erased(
+    inner: &Arc<Inner>,
+    previous: Option<&Arc<Inner>>,
+    poll: super::shard::run::ErasedPoll<'_>,
+) {
     if inner.shutdown_on_panic {
-        return block_on_here(inner, panic::watched(inner, future));
+        let mut notified = core::pin::pin!(inner.on_panic.notified());
+        let mut watched = panic::Watched::new(inner, notified.as_mut(), poll);
+        block_on_here_erased(inner, previous, watched.erased());
+        return;
     }
-    block_on_here(inner, future)
+    block_on_here_erased(inner, previous, poll);
 }
 
 fn block_on_here<F: Future>(inner: &Arc<Inner>, future: F) -> F::Output {
     let runtime = context::set_runtime(inner);
-    // Pinned here once: the calls below take it by reference.
-    let mut future = core::pin::pin!(future);
+    let mut slot = core::pin::pin!(super::shard::run::PollSlot::new(future));
+    block_on_here_erased(inner, runtime.previous(), slot.as_mut().erased());
+    // SAFETY: `block_on_here_erased` returns only after `poll` returned `true`.
+    unsafe { slot.as_mut().take_output() }
+}
+
+fn block_on_here_erased(
+    inner: &Arc<Inner>,
+    previous: Option<&Arc<Inner>>,
+    poll: super::shard::run::ErasedPoll<'_>,
+) {
     // On the shard this thread runs, the call nests, inside the shard: one of
     // another runtime than the shard serves keeps its timers in wheels of
     // its own and its loop runs under the one the shard serves
     // (`proofs/tla/nested/Nested.tla`, `proofs/tla/clock/OneWheel.tla`).
-    if let Some(output) = context::current(|current| {
-        current.map(|shard| shard.block_on_nested(future.as_mut(), runtime.previous(), inner))
+    let mut poll = Some(poll);
+    if context::current(|current| {
+        if let Some(shard) = current
+            && let Some(poll) = poll.take()
+        {
+            shard.block_on_nested(poll, previous, inner);
+            return true;
+        }
+        false
     }) {
-        return output;
+        return;
     }
+    let Some(poll) = poll else {
+        return;
+    };
     let shard = own_shard();
     let _current = context::enter(&shard);
     let _guest = super::paused::Guest::enter(inner, &shard.shared);
@@ -722,7 +876,7 @@ fn block_on_here<F: Future>(inner: &Arc<Inner>, future: F) -> F::Output {
         .map(|seed| super::rng::Reseeded::new(seed, 0));
     #[cfg(port)]
     shard.take_port_back();
-    shard.block_on_then_leave(future.as_mut())
+    shard.block_on_then_leave_erased(poll);
 }
 
 /// Runs `future` to its end on the calling thread, running other tasks of
@@ -765,24 +919,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    // With no task hooks nothing the spawn runs is the user's, so nothing
-    // sets or unsets the thread's runtime meanwhile: it is used in place.
-    let spawned = context::with_runtime(|inner| match inner {
-        Some(inner) if inner.task_hooks.is_none() => Ok(spawn_with(inner, future)),
-        _ => Err(future),
-    });
-    spawned.unwrap_or_else(spawn_current)
-}
-
-/// [`spawn`] on the runtime [`current`] finds: out of line, so the spawn of a
-/// thread whose runtime is set and has no hooks carries none of it.
-#[inline(never)]
-fn spawn_current<F>(future: F) -> Task<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    spawn_with(&current(), future)
+    spawn_planned(prepare_spawn(), future)
 }
 
 /// Spawns a task that stays on the calling thread: a worker's shard, or the
@@ -799,7 +936,14 @@ where
     F: Future + 'static,
     F::Output: 'static,
 {
-    spawn_here::<_, true>(future, context_hooks())
+    let plan = prepare_spawn_local();
+    // SAFETY: the task's schedule sends a woken bound task only to its home's
+    // thread; the future is 'static.
+    let (runnable, task) = unsafe { task::spawn_unchecked(future, plan.sched) };
+    // SAFETY: `plan.home` is this thread's home, kept alive by `runnable`'s
+    // schedule, and the new task is on no list.
+    unsafe { finish_spawn_local(plan.home, plan.hooks, runnable, task.id()) };
+    task
 }
 
 /// Runs `f` on the blocking pool of the runtime this thread is inside, or of

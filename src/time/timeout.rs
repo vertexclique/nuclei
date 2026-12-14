@@ -65,9 +65,7 @@ impl<F: Future> Future for Timeout<F> {
         if let Poll::Ready(output) = future.poll(cx) {
             return Poll::Ready(Ok(output));
         }
-        Pin::new(&mut this.sleep)
-            .poll(cx)
-            .map(|()| Err(Elapsed::new()))
+        this.sleep.poll_timeout(cx).map(|()| Err(Elapsed::new()))
     }
 }
 

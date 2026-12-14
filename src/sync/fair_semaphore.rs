@@ -274,6 +274,7 @@ impl FairWait {
     /// pass granted them; with the budget spent, permits it got go back
     /// through `give_back` and it yields. A grant to a wait that queued in an
     /// earlier poll spends nothing: that wait yielded.
+    #[inline(always)]
     pub(super) fn poll(
         &mut self,
         sem: &FairSemaphore,
@@ -281,13 +282,72 @@ impl FairWait {
         waker: &Waker,
         give_back: impl FnOnce(usize),
     ) -> Poll<Result<(), Closed>> {
-        self.poll_admitted(sem, n, waker, crate::coop::try_spend, give_back)
+        let mut give_back = Some(give_back);
+        self.poll_budgeted(sem, n, waker, &mut |k| {
+            if let Some(f) = give_back.take() {
+                f(k);
+            }
+        })
+    }
+
+    /// Non-generic core of [`poll`](Self::poll) using `crate::coop::try_spend`
+    /// directly so the hot path has no indirect call and `give_back` is only
+    /// invoked when the cooperative budget is exhausted.
+    fn poll_budgeted(
+        &mut self,
+        sem: &FairSemaphore,
+        n: usize,
+        waker: &Waker,
+        give_back: &mut dyn FnMut(usize),
+    ) -> Poll<Result<(), Closed>> {
+        let granted = if self.wait.is_queued() {
+            self.wait.poll(&sem.queue, Some(waker))
+        } else {
+            match sem.try_acquire(n) {
+                Ok(()) => {
+                    if crate::coop::try_spend() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    give_back(n);
+                    crate::coop::refused(waker);
+                    return Poll::Pending;
+                }
+                Err(seen) if observed_closed(seen) => {
+                    return if crate::coop::try_spend() {
+                        Poll::Ready(Err(Closed))
+                    } else {
+                        crate::coop::refused(waker);
+                        Poll::Pending
+                    };
+                }
+                Err(_) => {}
+            }
+            sem.enqueue(&mut self.wait, n, waker);
+            match self.wait.poll(&sem.queue, None) {
+                Poll::Ready(payload) if !crate::coop::try_spend() => {
+                    if payload != CLOSED_GRANT {
+                        give_back(n);
+                    }
+                    crate::coop::refused(waker);
+                    return Poll::Pending;
+                }
+                granted => granted,
+            }
+        };
+        granted.map(|payload| {
+            if payload == CLOSED_GRANT {
+                Err(Closed)
+            } else {
+                Ok(())
+            }
+        })
     }
 
     /// [`poll`](Self::poll) with `admit` in place of the budget: asked once
     /// a first poll would complete, and it wakes nobody. On `false` what the
     /// poll got goes to `give_back` first, then the task is woken through the
     /// budget's refusal, and the poll answers `Pending`.
+    #[cfg(all(loom, test))]
     pub(super) fn poll_admitted(
         &mut self,
         sem: &FairSemaphore,

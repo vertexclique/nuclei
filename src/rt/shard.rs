@@ -79,7 +79,7 @@ mod made;
 mod order;
 #[cfg(port)]
 mod port;
-mod run;
+pub(crate) mod run;
 pub(crate) mod signal;
 mod spin;
 mod stats;
