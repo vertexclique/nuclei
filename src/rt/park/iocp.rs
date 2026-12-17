@@ -357,6 +357,7 @@ impl Poller {
     /// (`None` waits, a zero timeout only looks), taking at most `max`
     /// packets (at least one). Calls `on_packet` with each operation's
     /// packet. Returns whether a wake came.
+    #[inline(always)]
     pub(crate) fn wait_at_most(
         &mut self,
         max: usize,

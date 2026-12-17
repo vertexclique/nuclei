@@ -72,7 +72,8 @@ pub(super) struct TaskVTable {
     pub(super) run: unsafe fn(*const ()) -> bool,
     /// The table of every waker of the task.
     pub(super) waker: RawWakerVTable,
-    /// Allocation layout of `Cell<F, S>`, so [`RawSched::destroy`] needs no `F`.
+    /// Allocation layout of `Cell<F, S>`, used by [`RawSched::destroy_uncached`]
+    /// for tasks larger than the thread-local cache.
     layout: Layout,
     /// Drops `(*cell.core).future` in place (a no-op when `!needs_drop::<F>()`).
     drop_future_core: unsafe fn(*const ()),
@@ -124,16 +125,16 @@ pub(crate) struct DetachedComplete {
 pub(crate) struct RawSchedOps {
     pub(crate) schedule: unsafe fn(*const (), ScheduleInfo),
     pub(crate) drop_runnable: unsafe fn(*const ()),
-    pub(crate) destroy: unsafe fn(*const ()),
+    pub(crate) destroy_classes: [unsafe fn(*const ()); crate::mem::CLASSES],
+    pub(crate) destroy_uncached: unsafe fn(*const ()),
     pub(crate) wake: unsafe fn(*const ()),
     pub(crate) wake_by_ref: unsafe fn(*const ()),
     pub(crate) drop_waker: unsafe fn(*const ()),
     pub(crate) end_queued: unsafe fn(*const ()) -> bool,
-    pub(crate) finish_pending: unsafe fn(*const ()) -> bool,
+    pub(crate) finish_pending_slow: unsafe fn(*const (), usize) -> bool,
     pub(crate) finish_panicked: unsafe fn(*const (), Panic) -> bool,
     pub(crate) finish_drop_panicked: unsafe fn(*const (), Panic) -> bool,
-    pub(crate) drop_future_here: unsafe fn(*const ()) -> Option<Panic>,
-    pub(crate) drop_future_noop: unsafe fn(*const ()) -> Option<Panic>,
+    pub(crate) ended_with_drop: unsafe fn(*const (), Option<Panic>) -> Option<Panic>,
     pub(crate) complete_value_trivial: unsafe fn(*const ()) -> bool,
     pub(crate) complete_value_checked: unsafe fn(*const ()) -> Option<DetachedComplete>,
     pub(crate) commit_detached: unsafe fn(*const (), DetachedComplete) -> Option<Waker>,
@@ -152,9 +153,14 @@ macro_rules! concrete_raw_sched_ops {
                 // SAFETY: delegates to `RawSched<$sched>::drop_runnable`.
                 unsafe { crate::rt::task::RawSched::<$sched>::drop_runnable(ptr) }
             }
-            unsafe fn destroy(ptr: *const ()) {
-                // SAFETY: delegates to `RawSched<$sched>::destroy`.
-                unsafe { crate::rt::task::RawSched::<$sched>::destroy(ptr) }
+            unsafe fn destroy_class<const CLASS: usize>(ptr: *const ()) {
+                // SAFETY: delegates to `RawSched<$sched>::destroy_class::<CLASS>`.
+                unsafe { crate::rt::task::RawSched::<$sched>::destroy_class::<CLASS>(ptr) }
+            }
+            #[cold]
+            unsafe fn destroy_uncached(ptr: *const ()) {
+                // SAFETY: delegates to `RawSched<$sched>::destroy_uncached`.
+                unsafe { crate::rt::task::RawSched::<$sched>::destroy_uncached(ptr) }
             }
             unsafe fn wake(ptr: *const ()) {
                 // SAFETY: delegates to `RawSched<$sched>::wake`.
@@ -165,17 +171,17 @@ macro_rules! concrete_raw_sched_ops {
                 unsafe { crate::rt::task::RawSched::<$sched>::wake_by_ref(ptr) }
             }
             unsafe fn drop_waker(ptr: *const ()) {
-                // SAFETY: delegates to `RawSched<$sched>::drop_waker`.
-                unsafe { crate::rt::task::RawSched::<$sched>::drop_waker(ptr) }
+                // SAFETY: delegates to `RawSched<$sched>::drop_waker_body`.
+                unsafe { crate::rt::task::RawSched::<$sched>::drop_waker_body(ptr) }
             }
             #[cold]
             unsafe fn end_queued(ptr: *const ()) -> bool {
                 // SAFETY: delegates to `RawSched<$sched>::end_queued`.
                 unsafe { crate::rt::task::RawSched::<$sched>::end_queued(ptr) }
             }
-            unsafe fn finish_pending(ptr: *const ()) -> bool {
-                // SAFETY: delegates to `RawSched<$sched>::finish_pending`.
-                unsafe { crate::rt::task::RawSched::<$sched>::finish_pending(ptr) }
+            unsafe fn finish_pending_slow(ptr: *const (), state: usize) -> bool {
+                // SAFETY: delegates to `RawSched<$sched>::finish_pending_slow`.
+                unsafe { crate::rt::task::RawSched::<$sched>::finish_pending_slow(ptr, state) }
             }
             #[cold]
             unsafe fn finish_panicked(ptr: *const (), panic: crate::rt::caught::Panic) -> bool {
@@ -190,13 +196,13 @@ macro_rules! concrete_raw_sched_ops {
                 // SAFETY: delegates to `RawSched<$sched>::finish_drop_panicked`.
                 unsafe { crate::rt::task::RawSched::<$sched>::finish_drop_panicked(ptr, panic) }
             }
-            unsafe fn drop_future_here(ptr: *const ()) -> Option<crate::rt::caught::Panic> {
-                // SAFETY: delegates to `RawSched<$sched>::drop_future_here`.
-                unsafe { crate::rt::task::RawSched::<$sched>::drop_future_here(ptr) }
-            }
-            unsafe fn drop_future_noop(ptr: *const ()) -> Option<crate::rt::caught::Panic> {
-                // SAFETY: delegates to `RawSched<$sched>::drop_future_noop`.
-                unsafe { crate::rt::task::RawSched::<$sched>::drop_future_noop(ptr) }
+            #[cold]
+            unsafe fn ended_with_drop(
+                ptr: *const (),
+                dropped: Option<crate::rt::caught::Panic>,
+            ) -> Option<crate::rt::caught::Panic> {
+                // SAFETY: delegates to `RawSched<$sched>::ended_with_drop`.
+                unsafe { crate::rt::task::RawSched::<$sched>::ended_with_drop(ptr, dropped) }
             }
             unsafe fn complete_value_trivial(ptr: *const ()) -> bool {
                 // SAFETY: delegates to `RawSched<$sched>::complete_value_trivial`.
@@ -219,16 +225,33 @@ macro_rules! concrete_raw_sched_ops {
             crate::rt::task::RawSchedOps {
                 schedule,
                 drop_runnable,
-                destroy,
+                destroy_classes: [
+                    destroy_class::<0>,
+                    destroy_class::<1>,
+                    destroy_class::<2>,
+                    destroy_class::<3>,
+                    destroy_class::<4>,
+                    destroy_class::<5>,
+                    destroy_class::<6>,
+                    destroy_class::<7>,
+                    destroy_class::<8>,
+                    destroy_class::<9>,
+                    destroy_class::<10>,
+                    destroy_class::<11>,
+                    destroy_class::<12>,
+                    destroy_class::<13>,
+                    destroy_class::<14>,
+                    destroy_class::<15>,
+                ],
+                destroy_uncached,
                 wake,
                 wake_by_ref,
                 drop_waker,
                 end_queued,
-                finish_pending,
+                finish_pending_slow,
                 finish_panicked,
                 finish_drop_panicked,
-                drop_future_here,
-                drop_future_noop,
+                ended_with_drop,
                 complete_value_trivial,
                 complete_value_checked,
                 commit_detached,
@@ -263,16 +286,33 @@ impl<S: Schedule> RawSched<S> {
     pub(crate) const OPS: RawSchedOps = RawSchedOps {
         schedule: Self::schedule,
         drop_runnable: Self::drop_runnable,
-        destroy: Self::destroy,
+        destroy_classes: [
+            Self::destroy_class::<0>,
+            Self::destroy_class::<1>,
+            Self::destroy_class::<2>,
+            Self::destroy_class::<3>,
+            Self::destroy_class::<4>,
+            Self::destroy_class::<5>,
+            Self::destroy_class::<6>,
+            Self::destroy_class::<7>,
+            Self::destroy_class::<8>,
+            Self::destroy_class::<9>,
+            Self::destroy_class::<10>,
+            Self::destroy_class::<11>,
+            Self::destroy_class::<12>,
+            Self::destroy_class::<13>,
+            Self::destroy_class::<14>,
+            Self::destroy_class::<15>,
+        ],
+        destroy_uncached: Self::destroy_uncached,
         wake: Self::wake,
         wake_by_ref: Self::wake_by_ref,
-        drop_waker: Self::drop_waker,
+        drop_waker: Self::drop_waker_body,
         end_queued: Self::end_queued,
-        finish_pending: Self::finish_pending,
+        finish_pending_slow: Self::finish_pending_slow,
         finish_panicked: Self::finish_panicked,
         finish_drop_panicked: Self::finish_drop_panicked,
-        drop_future_here: Self::drop_future_here,
-        drop_future_noop: Self::drop_future_noop,
+        ended_with_drop: Self::ended_with_drop,
         complete_value_trivial: Self::complete_value_trivial,
         complete_value_checked: Self::complete_value_checked,
         commit_detached: Self::commit_detached,
@@ -286,6 +326,7 @@ impl<S: Schedule> RawSched<S> {
         unsafe { &*ptr.cast::<CellHead<S>>() }
     }
 
+    #[inline(always)]
     pub(crate) unsafe fn wake(ptr: *const ()) {
         // SAFETY: a waker refers to a live task, and this one's reference is
         // spent below exactly once.
@@ -294,7 +335,7 @@ impl<S: Schedule> RawSched<S> {
             let mut state = header.state.load(Ordering::Acquire);
             loop {
                 if state & (COMPLETED | CLOSED) != 0 {
-                    Self::drop_waker(ptr);
+                    Self::drop_waker_cold(ptr);
                     return;
                 }
                 let new = state | SCHEDULED;
@@ -313,7 +354,7 @@ impl<S: Schedule> RawSched<S> {
                     }
                     // Already scheduled, or running: the run reschedules it.
                     Ok(_) => {
-                        Self::drop_waker(ptr);
+                        Self::drop_waker_cold(ptr);
                         return;
                     }
                     Err(actual) => state = actual,
@@ -322,6 +363,7 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
+    #[inline(always)]
     pub(crate) unsafe fn wake_by_ref(ptr: *const ()) {
         // SAFETY: a waker refers to a live task, which it keeps alive while
         // the schedule runs.
@@ -360,7 +402,15 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
-    pub(crate) unsafe fn drop_waker(ptr: *const ()) {
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_waker_cold(ptr: *const ()) {
+        // SAFETY: the caller's contract.
+        unsafe { Self::drop_waker_body(ptr) }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn drop_waker_body(ptr: *const ()) {
         // SAFETY: a waker refers to a live task; its reference goes here.
         unsafe {
             let header = &Self::head(ptr).header;
@@ -375,7 +425,7 @@ impl<S: Schedule> RawSched<S> {
                         .store(SCHEDULED | CLOSED | REFERENCE, Ordering::Release);
                     Self::schedule(ptr, ScheduleInfo::new(false));
                 } else {
-                    Self::destroy(ptr);
+                    (header.vtable.destroy)(ptr);
                 }
             }
         }
@@ -399,7 +449,7 @@ impl<S: Schedule> RawSched<S> {
                 if new & (COMPLETED | CLOSED) == 0 {
                     Self::end_unawaited(ptr);
                 } else {
-                    Self::destroy(ptr);
+                    (header.vtable.destroy)(ptr);
                 }
             }
         }
@@ -423,13 +473,14 @@ impl<S: Schedule> RawSched<S> {
             Self::drop_unawaited(ptr);
             let new = header.state.fetch_sub(REFERENCE, Ordering::AcqRel) - REFERENCE;
             if new & !FLAGS == 0 && new & TASK == 0 {
-                Self::destroy(ptr);
+                (header.vtable.destroy)(ptr);
             }
         }
     }
 
     /// Hands a `Runnable` for the task to its schedule. The caller made the
     /// reference the runnable takes over.
+    #[inline(always)]
     pub(crate) unsafe fn schedule(ptr: *const (), info: ScheduleInfo) {
         // SAFETY: the reference handed over keeps the task alive until the
         // runnable is run or dropped; the schedule's own contract covers
@@ -462,7 +513,7 @@ impl<S: Schedule> RawSched<S> {
     /// # Safety
     ///
     /// The caller owns the live future.
-    pub(crate) unsafe fn drop_future_here(ptr: *const ()) -> Option<Panic> {
+    unsafe fn drop_future_here(ptr: *const ()) -> Option<Panic> {
         // SAFETY: the caller owns the live future.
         unsafe {
             let head = Self::head(ptr);
@@ -478,22 +529,18 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
-    /// [`drop_future_here`](Self::drop_future_here) when
-    /// `!core::mem::needs_drop::<F>()`: no drop call or unwind catch is needed.
+    /// Runs the terminate hook (if any) and merges its panic with `dropped`.
     ///
     /// # Safety
     ///
-    /// The caller owns the live future and `!core::mem::needs_drop::<F>()`.
-    #[inline]
-    pub(crate) unsafe fn drop_future_noop(ptr: *const ()) -> Option<Panic> {
+    /// `ptr` is a live task whose future was just dropped.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn ended_with_drop(ptr: *const (), dropped: Option<Panic>) -> Option<Panic> {
         // SAFETY: the caller's contract.
         unsafe {
             let head = Self::head(ptr);
-            head.schedule.drop_future(&head.header.links, || {});
-            if !head.schedule.has_hooks() {
-                return None;
-            }
-            ended_with(&head.schedule, head.header.id, None)
+            ended_with(&head.schedule, head.header.id, dropped)
         }
     }
 
@@ -510,10 +557,9 @@ impl<S: Schedule> RawSched<S> {
             let head = Self::head(ptr);
             let mut dropped = None;
             let drop_core = head.header.vtable.drop_future_core;
-            let mut run = || {
+            head.schedule.drop_future_off(&head.header.links, || {
                 dropped = caught::catch(|| drop_core(ptr));
-            };
-            head.schedule.drop_future_off(&head.header.links, &mut run);
+            });
             if dropped.is_none() && !head.schedule.has_hooks() {
                 return None;
             }
@@ -623,7 +669,8 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
-    pub(crate) unsafe fn destroy(ptr: *const ()) {
+    #[inline(always)]
+    pub(crate) unsafe fn destroy_class<const CLASS: usize>(ptr: *const ()) {
         // SAFETY: nothing refers to the task any more; its future and output
         // are gone, and the union has no drop glue of its own, so dropping
         // `CellHead<S>` drops every live field of `Cell<F, S>`.
@@ -632,15 +679,31 @@ impl<S: Schedule> RawSched<S> {
             let header = &(*head).header;
             super::names::forget(header.id);
             let owner = header.owner;
-            let layout = header.vtable.layout;
             // What the memory holds (the schedule, a stored waker) may panic
             // as it goes: the memory is freed all the same.
             if let Some(panic) = caught::catch(|| core::ptr::drop_in_place(head)) {
                 lost_freeing(panic);
             }
-            // SAFETY: the memory came from `mem::alloc` with the cell's
-            // layout and `owner`, and nothing uses it now.
-            crate::mem::free(NonNull::new_unchecked(head.cast()), layout, owner);
+            // SAFETY: the memory came from `mem::alloc` with class `CLASS`
+            // and `owner`, and nothing uses it now.
+            crate::mem::free_class_const::<CLASS>(NonNull::new_unchecked(head.cast()), owner);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn destroy_uncached(ptr: *const ()) {
+        // SAFETY: as `destroy_class`, for a layout outside the cache classes.
+        unsafe {
+            let head = ptr.cast_mut().cast::<CellHead<S>>();
+            let header = &(*head).header;
+            super::names::forget(header.id);
+            let layout = header.vtable.layout;
+            if let Some(panic) = caught::catch(|| core::ptr::drop_in_place(head)) {
+                lost_freeing(panic);
+            }
+            // SAFETY: allocated with `layout` itself, and nothing uses it now.
+            crate::mem::free_uncached(NonNull::new_unchecked(head.cast()), layout);
         }
     }
 
@@ -664,21 +727,18 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
-    /// The end of a run whose poll returned `Poll::Pending`.
+    /// Contended, rescheduled, closed, or last-reference path after a poll
+    /// returned `Poll::Pending` (`schedule.pending` already ran).
     ///
     /// # Safety
     ///
-    /// The caller holds the run's reference with `RUNNING` set and already
-    /// left the coop task.
-    pub(crate) unsafe fn finish_pending(ptr: *const ()) -> bool {
+    /// The caller holds the run's reference with `RUNNING` set, already left
+    /// the coop task, and already called `schedule.pending(&header.links)`.
+    #[inline(never)]
+    pub(crate) unsafe fn finish_pending_slow(ptr: *const (), mut state: usize) -> bool {
         // SAFETY: the caller's contract.
         unsafe {
-            let head = Self::head(ptr);
-            let header = &head.header;
-            // The poll may have woken the task, cloned its waker, or a handle
-            // may have registered meanwhile: read the word fresh.
-            let mut state = header.state.load(Ordering::Acquire);
-            head.schedule.pending(&header.links);
+            let header = &Self::head(ptr).header;
             loop {
                 if state & CLOSED != 0 {
                     return Self::end_closed(ptr);
@@ -765,20 +825,22 @@ impl<S: Schedule> RawSched<S> {
     ///
     /// The caller holds the run's reference, `Ok(value)` is written in the
     /// cell, and `!core::mem::needs_drop::<F::Output>()`.
+    #[inline(always)]
     pub(crate) unsafe fn complete_value_trivial(ptr: *const ()) -> bool {
         // SAFETY: the run's reference is live until the exchange drops it,
         // and `Ok(value)` needs no drop if unclaimed or cancelled.
         unsafe {
             let header = &Self::head(ptr).header;
             let mut state = header.state.load(Ordering::Acquire);
-            let mut awaiter = None;
-            let mut claimed = false;
+            let mut claimed: Option<Option<Waker>> = None;
             let last = loop {
-                if !claimed && state & AWAITER != 0 && state & (NOTIFYING | REGISTERING) == 0 {
+                if claimed.is_none()
+                    && state & AWAITER != 0
+                    && state & (NOTIFYING | REGISTERING) == 0
+                {
                     let (waker, ours, now) = header.claim();
                     if ours {
-                        awaiter = waker;
-                        claimed = true;
+                        claimed = Some(waker);
                     }
                     state = now;
                 }
@@ -786,7 +848,7 @@ impl<S: Schedule> RawSched<S> {
                 if state & TASK == 0 {
                     new |= CLOSED;
                 }
-                if claimed {
+                if claimed.is_some() {
                     new &= !(NOTIFYING | AWAITER);
                 }
                 new -= REFERENCE;
@@ -801,9 +863,9 @@ impl<S: Schedule> RawSched<S> {
                 }
             };
             if last {
-                Self::destroy(ptr);
+                (header.vtable.destroy)(ptr);
             }
-            if let Some(waker) = awaiter {
+            if let Some(Some(waker)) = claimed {
                 wake_caught(waker);
             }
             false
@@ -819,6 +881,7 @@ impl<S: Schedule> RawSched<S> {
     ///
     /// The caller holds the run's reference and `Ok(value)` is written in the
     /// cell.
+    #[inline(always)]
     pub(crate) unsafe fn complete_value_checked(ptr: *const ()) -> Option<DetachedComplete> {
         // SAFETY: the run's reference is live until the exchange drops it.
         unsafe {
@@ -868,7 +931,7 @@ impl<S: Schedule> RawSched<S> {
                 }
             };
             if last {
-                Self::destroy(ptr);
+                (header.vtable.destroy)(ptr);
             }
             if let Some(waker) = awaiter {
                 wake_caught(waker);
@@ -922,7 +985,7 @@ impl<S: Schedule> RawSched<S> {
                 }
             };
             if last {
-                Self::destroy(ptr);
+                (header.vtable.destroy)(ptr);
             }
             awaiter
         }
@@ -978,7 +1041,7 @@ impl<S: Schedule> RawSched<S> {
                 }
             };
             if last {
-                Self::destroy(ptr);
+                (header.vtable.destroy)(ptr);
             }
             if let Some(Some(panic)) = unclaimed {
                 lost_unawaited(panic);
@@ -1035,7 +1098,10 @@ where
         schedule: S::RAW_OPS.schedule,
         drop_runnable: S::RAW_OPS.drop_runnable,
         read_output: Self::read_output,
-        destroy: S::RAW_OPS.destroy,
+        destroy: match crate::mem::class_of(Layout::new::<Cell<F, S>>()) {
+            Some(class) => S::RAW_OPS.destroy_classes[class],
+            None => S::RAW_OPS.destroy_uncached,
+        },
         run: Self::run,
         waker: RawWakerVTable::new(
             clone_waker,
@@ -1148,10 +1214,6 @@ where
         unsafe {
             let cell = Self::cell(ptr);
             let header = &cell.head.header;
-            // The poll's waker borrows the run's reference.
-            let waker =
-                ManuallyDrop::new(Waker::from_raw(RawWaker::new(ptr, &header.vtable.waker)));
-            let cx = &mut Context::from_waker(&waker);
 
             // A runnable's task is scheduled and not running, and nothing
             // clears SCHEDULED while the runnable waits: one addition turns
@@ -1168,14 +1230,20 @@ where
             // ones before them put back after it (a `block_on` inside a task
             // polls other tasks in between).
             let entered = crate::coop::enter_task(header.id);
-            // Each schedule's hooks are a check of its own, inline; a hook
-            // that panics panics the poll.
-            let mut poll = catch_unwind(AssertUnwindSafe(|| {
-                cell.head.schedule.before_poll(cell.head.header.id);
-                cell.core
-                    .with_mut(|core| F::poll(Pin::new_unchecked(&mut *(*core).future), cx))
-            }))
-            .map_err(Box::new);
+            let mut poll = {
+                // The poll's waker borrows the run's reference.
+                let waker =
+                    ManuallyDrop::new(Waker::from_raw(RawWaker::new(ptr, &header.vtable.waker)));
+                let cx = &mut Context::from_waker(&waker);
+                // Each schedule's hooks are a check of its own, inline; a hook
+                // that panics panics the poll.
+                catch_unwind(AssertUnwindSafe(|| {
+                    cell.head.schedule.before_poll(cell.head.header.id);
+                    cell.core
+                        .with_mut(|core| F::poll(Pin::new_unchecked(&mut *(*core).future), cx))
+                }))
+                .map_err(Box::new)
+            };
             if cell.head.schedule.has_hooks()
                 && let Some(panic) = cell.head.schedule.after_poll(header.id)
             {
@@ -1184,7 +1252,27 @@ where
             crate::coop::leave_task(entered);
 
             match poll {
-                Ok(Poll::Pending) => (S::RAW_OPS.finish_pending)(ptr),
+                Ok(Poll::Pending) => {
+                    // The poll may have woken the task, cloned its waker, or a
+                    // handle may have registered meanwhile: read the word fresh.
+                    let mut state = header.state.load(Ordering::Acquire);
+                    cell.head.schedule.pending(&header.links);
+                    if state & (CLOSED | SCHEDULED) == 0 {
+                        let new = (state & !RUNNING) - REFERENCE;
+                        if new & !FLAGS != 0 || new & TASK != 0 {
+                            match header.state.compare_exchange_weak(
+                                state,
+                                new,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => return false,
+                                Err(actual) => state = actual,
+                            }
+                        }
+                    }
+                    (S::RAW_OPS.finish_pending_slow)(ptr, state)
+                }
                 Ok(Poll::Ready(value)) => Self::finish_ready(ptr, value),
                 Err(payload) => (S::RAW_OPS.finish_panicked)(ptr, *payload),
             }
@@ -1196,16 +1284,24 @@ where
         // SAFETY: the caller holds the run's reference, `RUNNING` is set, and
         // the poll returned `Ready(value)`.
         unsafe {
-            let drop_panic = if core::mem::needs_drop::<F>() {
-                (S::RAW_OPS.drop_future_here)(ptr)
-            } else {
-                (S::RAW_OPS.drop_future_noop)(ptr)
-            };
-            if let Some(panic) = drop_panic {
+            let cell = Self::cell(ptr);
+            let mut dropped = None;
+            cell.head.schedule.drop_future(
+                &cell.head.header.links,
+                #[inline(always)]
+                || {
+                    dropped = caught::catch(|| {
+                        cell.core
+                            .with_mut(|core| ManuallyDrop::drop(&mut (*core).future))
+                    });
+                },
+            );
+            if (dropped.is_some() || cell.head.schedule.has_hooks())
+                && let Some(panic) = (S::RAW_OPS.ended_with_drop)(ptr, dropped)
+            {
                 return Self::finish_ready_drop_panicked(ptr, value, panic);
             }
-            Self::cell(ptr)
-                .core
+            cell.core
                 .with_mut(|core| (*core).output = ManuallyDrop::new(Ok(value)));
             if core::mem::needs_drop::<F::Output>() {
                 if let Some(detached) = (S::RAW_OPS.complete_value_checked)(ptr) {

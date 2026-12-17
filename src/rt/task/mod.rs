@@ -112,7 +112,7 @@ pub(crate) unsafe trait Schedule: Sized {
 
     /// [`drop_future`](Self::drop_future) for a runnable dropped without running, which may be
     /// on any thread: one that is not the list's owner decides nothing from `links`.
-    fn drop_future_off(&self, links: &list::Links, drop: &mut dyn FnMut()) {
+    fn drop_future_off(&self, links: &list::Links, drop: impl FnOnce()) {
         self.drop_future(links, drop);
     }
 

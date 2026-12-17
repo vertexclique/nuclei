@@ -27,13 +27,15 @@ impl Shard {
     /// call returned or unwound, so what waits on this shard is handed on.
     pub(crate) fn block_on_then_leave<F: core::future::Future>(&self, future: F) -> F::Output {
         let mut slot = core::pin::pin!(super::run::PollSlot::new(future));
-        self.block_on_then_leave_erased(slot.as_mut().erased());
+        let mut poll = slot.as_mut().erased();
+        self.block_on_then_leave_erased(&mut poll);
         // SAFETY: `block_on_then_leave_erased` returns only after `poll` returned `true`.
         unsafe { slot.as_mut().take_output() }
     }
 
     /// Non-generic core of [`block_on_then_leave`](Self::block_on_then_leave).
-    pub(crate) fn block_on_then_leave_erased(&self, poll: super::run::ErasedPoll<'_>) {
+    #[inline(always)]
+    pub(crate) fn block_on_then_leave_erased(&self, poll: &mut super::run::ErasedPoll<'_>) {
         crate::rt::context::deeper(self.limits.max_nesting, || {
             let signal = self.signal();
             self.run_then_leave_erased(poll, &signal);

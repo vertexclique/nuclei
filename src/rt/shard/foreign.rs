@@ -117,7 +117,7 @@ impl Shard {
     #[inline(never)]
     pub(crate) fn block_on_nested(
         &self,
-        poll: ErasedPoll<'_>,
+        poll: &mut ErasedPoll<'_>,
         found: Option<&Arc<Inner>>,
         inner: &Arc<Inner>,
     ) {
@@ -132,22 +132,22 @@ impl Shard {
     /// `outer`'s `block_on` serves.
     pub(crate) fn block_on_foreign(
         &self,
-        poll: ErasedPoll<'_>,
+        poll: &mut ErasedPoll<'_>,
         outer: &Arc<Inner>,
         inner: &Arc<Inner>,
     ) {
-        struct ForeignPoll<'a> {
+        struct ForeignPoll<'a, 'b> {
             shard: &'a Shard,
             at: Option<usize>,
             inner: &'a Arc<Inner>,
-            poll: ErasedPoll<'a>,
+            poll: &'a mut ErasedPoll<'b>,
         }
         unsafe fn poll_foreign(data: *mut (), cx: &mut Context<'_>) -> bool {
             // SAFETY: `data` points to `ForeignPoll` alive for the nested run.
-            let state = unsafe { &mut *data.cast::<ForeignPoll<'_>>() };
+            let state = unsafe { &mut *data.cast::<ForeignPoll<'_, '_>>() };
             state
                 .shard
-                .poll_inside(state.at, state.inner, &mut state.poll, cx)
+                .poll_inside(state.at, state.inner, state.poll, cx)
         }
 
         // A watched shard may be taken in a poll: its wheels stay in place.
@@ -164,9 +164,9 @@ impl Shard {
             poll,
         };
         // SAFETY: `state` outlives `block_on_erased` and matches `poll_foreign`.
-        let erased =
+        let mut erased =
             unsafe { ErasedPoll::from_raw(core::ptr::from_mut(&mut state).cast(), poll_foreign) };
-        self.block_on_erased(erased);
+        self.block_on_erased(&mut erased);
     }
 
     /// The wheels for a nested frame of `inner`: those of a frame of it still

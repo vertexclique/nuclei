@@ -93,9 +93,12 @@ impl<const BOUND: bool> Drop for Sched<BOUND> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: each field is dropped once, here, and never used again.
+        // An unbound schedule (`!BOUND`) never holds a home.
         unsafe {
             ManuallyDrop::drop(&mut self.shard);
-            ManuallyDrop::drop(&mut self.home);
+            if BOUND {
+                ManuallyDrop::drop(&mut self.home);
+            }
             ManuallyDrop::drop(&mut self.hooks);
         }
     }
@@ -146,7 +149,7 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
 
     #[cold]
     #[inline(never)]
-    fn drop_future_off(&self, links: &Links, drop: &mut dyn FnMut()) {
+    fn drop_future_off(&self, links: &Links, drop: impl FnOnce()) {
         if BOUND {
             self.drop_future(links, drop);
             return;

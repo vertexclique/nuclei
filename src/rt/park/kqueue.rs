@@ -209,6 +209,7 @@ impl Poller {
     /// most `max` events (at least one) from the kernel. Calls `on_event`
     /// with the token and readiness of each ready source. Returns whether a
     /// wake came.
+    #[inline(always)]
     pub(crate) fn wait_at_most(
         &mut self,
         max: usize,

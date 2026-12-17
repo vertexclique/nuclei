@@ -466,7 +466,10 @@ unsafe fn taken_pos(head_pos: &AtomicU64, head_ahead: &AtomicU64, head: u64, pos
 /// `Leaf<T>` and `#[repr(C)] Cell<T>`; `read_cell` reads a ready `Cell<T>`
 /// into `out`.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "type-erased radix search takes fields and layout directly to avoid monomorphizing per T"
+)]
 unsafe fn take_past_erased(
     tail: &AtomicU64,
     root: &Atomic<Header>,

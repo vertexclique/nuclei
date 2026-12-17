@@ -776,13 +776,11 @@ pub(crate) fn with_in_task<R>(in_task: bool, f: impl FnOnce() -> R) -> R {
 /// # Panics
 ///
 /// When this thread is already `max` deep.
-#[expect(
-    clippy::panic,
-    reason = "documented under `# Panics` of `block_on` (`Builder::max_nesting`)"
-)]
+#[inline(always)]
 pub(crate) fn deeper<R>(max: usize, f: impl FnOnce() -> R) -> R {
     struct Up<'a>(&'a Here);
     impl Drop for Up<'_> {
+        #[inline(always)]
         fn drop(&mut self) {
             self.0.depth.set(self.0.depth.get() - 1);
         }
@@ -790,14 +788,24 @@ pub(crate) fn deeper<R>(max: usize, f: impl FnOnce() -> R) -> R {
     let here = local();
     let depth = here.depth.get();
     if depth >= max {
-        panic!(
-            "block_on is nested {max} deep on one thread, the most allowed: each level runs \
-             on the thread's stack (raise the limit with `Builder::max_nesting`)"
-        );
+        nesting_limit(max);
     }
     here.depth.set(depth + 1);
     let _up = Up(here);
     f()
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::panic,
+    reason = "documented under `# Panics` of `block_on`: nesting past `max_nesting`"
+)]
+fn nesting_limit(max: usize) -> ! {
+    panic!(
+        "block_on is nested {max} deep on one thread, the most allowed: each level runs \
+         on the thread's stack (raise the limit with `Builder::max_nesting`)"
+    );
 }
 
 /// This thread's own shard, made now if it has none.

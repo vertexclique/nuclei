@@ -48,9 +48,12 @@ fn kept(class: usize) -> usize {
 }
 
 /// The class of a task of `layout`, if it is cached.
-fn class_of(layout: Layout) -> Option<usize> {
-    (layout.align() <= STEP && layout.size() <= STEP * CLASSES && layout.size() > 0)
-        .then(|| layout.size().div_ceil(STEP) - 1)
+pub(crate) const fn class_of(layout: Layout) -> Option<usize> {
+    if layout.align() <= STEP && layout.size() <= STEP * CLASSES && layout.size() > 0 {
+        Some(layout.size().div_ceil(STEP) - 1)
+    } else {
+        None
+    }
 }
 
 /// The layout every block of `class` has.
@@ -455,6 +458,34 @@ pub(crate) unsafe fn free(ptr: NonNull<u8>, layout: Layout, owner: Owner) {
         // SAFETY: allocated with `layout` itself.
         None => unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) },
     }
+}
+
+/// [`free`] for a compile-time cached size class `CLASS < CLASSES`.
+///
+/// # Safety
+///
+/// `ptr` and `owner` came from `alloc` for a layout with
+/// `class_of == Some(CLASS)`, and nothing uses `ptr` any more.
+#[inline(always)]
+pub(crate) unsafe fn free_class_const<const CLASS: usize>(ptr: NonNull<u8>, owner: Owner) {
+    const { assert!(CLASS < CLASSES) };
+    if !cache::keep(CLASS, ptr, owner) {
+        // SAFETY: allocated with the class's layout.
+        unsafe { std::alloc::dealloc(ptr.as_ptr(), block(CLASS)) };
+    }
+}
+
+/// [`free`] for an uncached layout (`class_of(layout).is_none()`).
+///
+/// # Safety
+///
+/// `ptr` came from `alloc(layout)` with `class_of(layout).is_none()`, and
+/// nothing uses `ptr` any more.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn free_uncached(ptr: NonNull<u8>, layout: Layout) {
+    // SAFETY: allocated with `layout` itself.
+    unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
 }
 
 #[cfg(all(test, not(loom)))]

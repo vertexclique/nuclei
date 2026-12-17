@@ -29,17 +29,17 @@ impl Inner {
 
 /// Non-generic wrapper around an [`ErasedPoll`] that panics once a task of
 /// `inner` panicked.
-pub(super) struct Watched<'a, 'b> {
+pub(super) struct Watched<'a, 'b, 'c> {
     inner: &'a Inner,
     notified: Pin<&'b mut Notified<'a>>,
-    poll: ErasedPoll<'b>,
+    poll: &'b mut ErasedPoll<'c>,
 }
 
-impl<'a, 'b> Watched<'a, 'b> {
+impl<'a, 'b, 'c> Watched<'a, 'b, 'c> {
     pub(super) fn new(
         inner: &'a Inner,
         notified: Pin<&'b mut Notified<'a>>,
-        poll: ErasedPoll<'b>,
+        poll: &'b mut ErasedPoll<'c>,
     ) -> Self {
         Self {
             inner,
@@ -51,7 +51,7 @@ impl<'a, 'b> Watched<'a, 'b> {
     pub(super) fn erased(&mut self) -> ErasedPoll<'_> {
         unsafe fn poll_watched(data: *mut (), cx: &mut Context<'_>) -> bool {
             // SAFETY: `data` points to `Watched` alive for the run.
-            let state = unsafe { &mut *data.cast::<Watched<'_, '_>>() };
+            let state = unsafe { &mut *data.cast::<Watched<'_, '_, '_>>() };
             if state.inner.panicked.load(Ordering::Acquire) {
                 shut_down();
             }

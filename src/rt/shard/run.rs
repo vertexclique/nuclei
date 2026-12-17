@@ -168,18 +168,19 @@ impl Shard {
     #[cfg(test)]
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         let mut slot = pin!(PollSlot::new(future));
-        self.block_on_erased(slot.as_mut().erased());
+        let mut poll = slot.as_mut().erased();
+        self.block_on_erased(&mut poll);
         // SAFETY: `block_on_erased` returns only after `poll` returned `true`.
         unsafe { slot.as_mut().take_output() }
     }
 
     /// Non-generic core of [`block_on`](Self::block_on).
-    pub(crate) fn block_on_erased(&self, mut poll: ErasedPoll<'_>) {
+    pub(crate) fn block_on_erased(&self, poll: &mut ErasedPoll<'_>) {
         crate::sync::internal::freeze_frames();
         let unwinding = super::timers::ClearOnUnwind;
         context::deeper(self.limits.max_nesting, || {
             let signal = self.signal();
-            match self.run_loop(&mut poll, &signal) {
+            match self.run_loop(poll, &signal) {
                 Ok(()) => {
                     // The poll that finished the future may have found the shard taken: it is
                     // another thread's then, and its cell keeps no waker of this call.
@@ -254,7 +255,8 @@ impl Shard {
     /// [`block_on`](Self::block_on) for a future already pinned and woken
     /// through `signal`, on this shard, a thread's own, entered for the
     /// outermost `block_on` of the thread; then leaves (see `going`).
-    pub(crate) fn run_then_leave_erased(&self, mut poll: ErasedPoll<'_>, signal: &Arc<Signal>) {
+    #[inline(always)]
+    pub(crate) fn run_then_leave_erased(&self, poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) {
         struct Leaving<'a>(&'a Shard);
         impl Drop for Leaving<'_> {
             fn drop(&mut self) {
@@ -265,7 +267,7 @@ impl Shard {
         let unwinding = super::timers::ClearOnUnwind;
         loop {
             // A thread's own shard is never taken: nobody watches it.
-            if self.run_loop(&mut poll, signal).is_ok() {
+            if self.run_loop(poll, signal).is_ok() {
                 core::mem::forget(unwinding);
                 return;
             }
@@ -580,7 +582,7 @@ impl Shard {
     clippy::panic,
     reason = "documented under `# Panics` of `block_on`: the thread's shard cannot start"
 )]
-fn finish_on_own(poll: ErasedPoll<'_>, signal: &Arc<Signal>) {
+fn finish_on_own(poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) {
     let own = match context::own_shard() {
         Ok(own) => own,
         Err(err) => panic!("this thread's shard could not start: {err}"),
