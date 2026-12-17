@@ -1056,8 +1056,9 @@ fn tcp_pair_with_a_closed_window() -> (std::net::TcpStream, std::net::TcpStream,
                 Err(e) => panic!("{e}"),
             }
         }
-        let mut backoff = Duration::from_micros(300);
+        let mut backoff = Duration::from_millis(1);
         let mut last = readable();
+        let mut stable = 0u8;
         loop {
             assert!(
                 Instant::now() < deadline,
@@ -1070,10 +1071,30 @@ fn tcp_pair_with_a_closed_window() -> (std::net::TcpStream, std::net::TcpStream,
             let now = readable();
             if now != last {
                 last = now;
+                stable = 0;
                 continue;
             }
-            if !counts || sys::unacked(writer.as_raw_fd()).is_some_and(|n| n > 0) {
-                break 'settled;
+            if now < written && (!counts || sys::unacked(writer.as_raw_fd()).is_some_and(|n| n > 0))
+            {
+                // Confirm delivery actually stopped and the writer is still blocked,
+                // not merely paused mid-flight in loopback delivery.
+                match writer.write(&[0u8; 4096]) {
+                    Ok(n) => {
+                        written += n;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        stable += 1;
+                        if stable >= 2 {
+                            break 'settled;
+                        }
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            if counts && now >= written && sys::unacked(writer.as_raw_fd()).is_some_and(|n| n > 0) {
+                continue;
             }
             break;
         }
