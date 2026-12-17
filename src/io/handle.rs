@@ -323,12 +323,50 @@ impl<T> Handle<T> {
     /// offset moves there, and the handle's next operation starts from the
     /// offset std leaves.
     fn hand_file_back(&mut self) {
-        if let Some(file) = self.file.take()
-            && let Ok(fd) = self.source.raw_fd()
-        {
-            let _ = sys::seek(fd, Some(file.cursor()));
+        if let Some(file) = self.file.take() {
+            hand_file_back_inner(&self.source, file);
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn hand_file_back_inner(source: &Source, file: Arc<FileIo>) {
+    if let Ok(fd) = source.raw_fd() {
+        let _ = sys::seek(fd, Some(file.cursor()));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn deliver_unsent_source(source: &Arc<Source>) {
+    let _ = crate::sync::internal::blocking(crate::time::timeout(
+        crate::rt::linger::time(),
+        core::future::poll_fn(|cx| source.poll_drain(cx)),
+    ));
+}
+
+#[cold]
+#[inline(never)]
+fn deliver_unsent_file(file: &Arc<FileIo>) {
+    crate::sync::internal::blocking(deliver_file(file));
+}
+
+#[cold]
+#[inline(never)]
+fn drop_file_unsent(file: Arc<FileIo>) {
+    if crate::runtime::worker_index().is_some() || crate::rt::blocking::on_pool_thread() {
+        crate::rt::linger::hand_file(async move { deliver_file(&file).await });
+    } else {
+        crate::sync::internal::blocking(deliver_file(&file));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_linger(source: &Arc<Source>, kept: Kept, own: Raw) {
+    source.linger(own);
+    crate::rt::linger::hand(linger(Arc::clone(source), kept, own));
 }
 
 impl<T> Handle<T> {
@@ -336,14 +374,10 @@ impl<T> Handle<T> {
     /// runtime's linger passed): on a shard, its other tasks run meanwhile.
     fn deliver_unsent(&self) {
         if self.source.has_unsent() {
-            let source = &self.source;
-            let _ = crate::sync::internal::blocking(crate::time::timeout(
-                crate::rt::linger::time(),
-                core::future::poll_fn(|cx| source.poll_drain(cx)),
-            ));
+            deliver_unsent_source(&self.source);
         }
         if let Some(file) = self.file.get().filter(|f| f.has_unsent()) {
-            crate::sync::internal::blocking(deliver_file(file));
+            deliver_unsent_file(file);
         }
     }
 
@@ -377,11 +411,7 @@ impl<T> Drop for Handle<T> {
         // on a thread of the blocking pool, whose writes the wait would need
         // (proofs/tla/going/Linger.tla, `pool_delivers`).
         if let Some(file) = self.file.take().filter(|f| f.has_unsent()) {
-            if crate::runtime::worker_index().is_some() || crate::rt::blocking::on_pool_thread() {
-                crate::rt::linger::hand_file(async move { deliver_file(&file).await });
-            } else {
-                crate::sync::internal::blocking(deliver_file(&file));
-            }
+            drop_file_unsent(file);
         }
         // SAFETY: taken once, here; the field is never used again.
         let io = unsafe { ManuallyDrop::take(&mut self.io) };
@@ -399,8 +429,7 @@ impl<T> Drop for Handle<T> {
         // out and, for a stream set to zero linger, acknowledged, and closes
         // then: the drain needs no descriptor of its own (and on Windows,
         // closing a socket would cancel its sends).
-        self.source.linger(own);
-        crate::rt::linger::hand(linger(Arc::clone(&self.source), Kept::new(io), own));
+        drop_linger(&self.source, Kept::new(io), own);
     }
 }
 

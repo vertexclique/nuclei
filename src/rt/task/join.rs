@@ -217,16 +217,118 @@ unsafe fn cancel(ptr: *const ()) {
     }
 }
 
+/// Non-generic contended or completed loop of [`Task::set_detached`] after the
+/// uncontended fast-path exchange returned `Err(state)`.
+///
+/// # Safety
+///
+/// `ptr` is a live task whose `TASK` flag the caller holds, and `out` points
+/// to uninitialized storage of `Result<T, Panic>` matching the task's output.
+#[cold]
+#[inline(never)]
+unsafe fn set_detached_slow(ptr: *const (), mut state: usize, out: *mut ()) -> bool {
+    // SAFETY: the TASK flag keeps the task alive.
+    let header = unsafe { &*ptr.cast::<Header>() };
+    let mut has_output = false;
+    loop {
+        if state & COMPLETED != 0 && state & CLOSED == 0 {
+            // Completed and not taken: close it to take the output.
+            match header.state.compare_exchange_weak(
+                state,
+                state | CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // SAFETY: this exchange closed the completed task, so
+                    // the output is live and only this call takes it.
+                    unsafe { (header.vtable.read_output)(ptr, out) };
+                    has_output = true;
+                    state |= CLOSED;
+                }
+                Err(actual) => state = actual,
+            }
+            continue;
+        }
+        // The last reference with the task still open: close it and
+        // schedule it once more so its future is dropped where it runs.
+        let last = state & !FLAGS == 0;
+        let new = if last && state & CLOSED == 0 {
+            SCHEDULED | CLOSED | REFERENCE
+        } else {
+            state & !TASK
+        };
+        match header
+            .state
+            .compare_exchange_weak(state, new, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if last {
+                    // SAFETY: with no reference left, the handle decides:
+                    // a closed task is freed, an open one gets the
+                    // reference set above for its runnable.
+                    unsafe {
+                        if state & CLOSED == 0 {
+                            (header.vtable.schedule)(ptr, super::ScheduleInfo::new(false));
+                        } else {
+                            (header.vtable.destroy)(ptr);
+                        }
+                    }
+                }
+                return has_output;
+            }
+            Err(actual) => state = actual,
+        }
+    }
+}
+
+/// Non-generic closed-task branch of [`Task::poll_raw`].
+///
+/// Returns `Some(Poll::Pending)` while the future is still running or the coop
+/// budget refused, `Some(Poll::Ready(()))` when the task closed without an
+/// output, or `None` when a drop panic cleared `CLOSED` and turned the task
+/// into a completion (with the freshly loaded state word).
+#[cold]
+#[inline(never)]
+unsafe fn poll_closed_erased(
+    header: &Header,
+    mut state: usize,
+    cx: &mut Context<'_>,
+    charged: bool,
+) -> Result<Poll<()>, usize> {
+    loop {
+        // The future may still be in a run queue or a poll: wait for
+        // it to be dropped, then look again, as a cancel whose drop
+        // panicked ends as a completion with the panic.
+        if state & (SCHEDULED | RUNNING) != 0 {
+            header.register(cx.waker());
+            state = header.state.load(Ordering::Acquire);
+            if state & (SCHEDULED | RUNNING) != 0 {
+                return Ok(Poll::Pending);
+            }
+            if state & CLOSED == 0 {
+                return Err(state);
+            }
+            continue;
+        }
+        if !charged && !crate::coop::spend(cx.waker()) {
+            return Ok(Poll::Pending);
+        }
+        header.notify(Some(cx.waker()));
+        return Ok(Poll::Ready(()));
+    }
+}
+
 impl<T> Task<T> {
     /// Lets go of the handle. Returns the output when the task had completed
     /// and nobody took it, so the caller drops it outside the transition.
+    #[inline]
     fn set_detached(&mut self) -> Option<Result<T, Panic>> {
         let ptr = self.ptr.as_ptr().cast_const();
         let header = self.header();
-        let mut output = None;
         // A handle detached right after the spawn is the common case: one
         // exchange.
-        let Err(mut state) = header.state.compare_exchange_weak(
+        let Err(state) = header.state.compare_exchange_weak(
             SCHEDULED | TASK | REFERENCE,
             SCHEDULED | REFERENCE,
             Ordering::AcqRel,
@@ -234,58 +336,19 @@ impl<T> Task<T> {
         ) else {
             return None;
         };
-        loop {
-            if state & COMPLETED != 0 && state & CLOSED == 0 {
-                // Completed and not taken: close it to take the output.
-                match header.state.compare_exchange_weak(
-                    state,
-                    state | CLOSED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        output = Some(self.read_output());
-                        state |= CLOSED;
-                    }
-                    Err(actual) => state = actual,
-                }
-                continue;
-            }
-            // The last reference with the task still open: close it and
-            // schedule it once more so its future is dropped where it runs.
-            let last = state & !FLAGS == 0;
-            let new = if last && state & CLOSED == 0 {
-                SCHEDULED | CLOSED | REFERENCE
-            } else {
-                state & !TASK
-            };
-            match header.state.compare_exchange_weak(
-                state,
-                new,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if last {
-                        // SAFETY: with no reference left, the handle decides:
-                        // a closed task is freed, an open one gets the
-                        // reference set above for its runnable.
-                        unsafe {
-                            if state & CLOSED == 0 {
-                                (header.vtable.schedule)(ptr, super::ScheduleInfo::new(false));
-                            } else {
-                                (header.vtable.destroy)(ptr);
-                            }
-                        }
-                    }
-                    return output;
-                }
-                Err(actual) => state = actual,
-            }
+        let mut out = MaybeUninit::<Result<T, Panic>>::uninit();
+        // SAFETY: the handle holds `TASK` and `out` matches `Result<T, Panic>`.
+        let has_output = unsafe { set_detached_slow(ptr, state, out.as_mut_ptr().cast()) };
+        if has_output {
+            // SAFETY: `set_detached_slow` returns `true` only after writing `out`.
+            Some(unsafe { out.assume_init() })
+        } else {
+            None
         }
     }
 
     /// Moves the output out of the cell.
+    #[inline(always)]
     fn read_output(&self) -> Result<T, Panic> {
         let ptr = self.ptr.as_ptr().cast_const();
         let mut out = MaybeUninit::<Result<T, Panic>>::uninit();
@@ -319,22 +382,15 @@ impl<T> Task<T> {
         let mut state = header.state.load(Ordering::Acquire);
         loop {
             if state & CLOSED != 0 {
-                // The future may still be in a run queue or a poll: wait for
-                // it to be dropped, then look again, as a cancel whose drop
-                // panicked ends as a completion with the panic.
-                if state & (SCHEDULED | RUNNING) != 0 {
-                    header.register(cx.waker());
-                    state = header.state.load(Ordering::Acquire);
-                    if state & (SCHEDULED | RUNNING) != 0 {
-                        return Poll::Pending;
+                // SAFETY: the handle holds `TASK`.
+                match unsafe { poll_closed_erased(header, state, cx, charged) } {
+                    Ok(Poll::Pending) => return Poll::Pending,
+                    Ok(Poll::Ready(())) => return Poll::Ready(None),
+                    Err(actual) => {
+                        state = actual;
+                        continue;
                     }
-                    continue;
                 }
-                if !charged && !crate::coop::spend(cx.waker()) {
-                    return Poll::Pending;
-                }
-                header.notify(Some(cx.waker()));
-                return Poll::Ready(None);
             }
             if state & COMPLETED == 0 {
                 header.register(cx.waker());
@@ -387,13 +443,44 @@ impl<T> Drop for Task<T> {
     }
 }
 
+/// Cancels and detaches `ptr` in one non-generic call for [`Task::cancel_and_let_go`].
+///
+/// # Safety
+///
+/// Same as [`set_detached_slow`].
+#[cold]
+#[inline(never)]
+unsafe fn cancel_and_detach_erased(ptr: *const (), out: *mut ()) -> bool {
+    // SAFETY: the handle holds `TASK`.
+    unsafe {
+        cancel(ptr);
+        let header = &*ptr.cast::<Header>();
+        let Err(state) = header.state.compare_exchange_weak(
+            SCHEDULED | TASK | REFERENCE,
+            SCHEDULED | REFERENCE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) else {
+            return false;
+        };
+        set_detached_slow(ptr, state, out)
+    }
+}
+
 impl<T> Task<T> {
     /// The drop of a handle whose task may still run or hold its output:
     /// out of line, so the drop of an awaited handle carries none of it.
     #[inline(never)]
     fn cancel_and_let_go(&mut self) {
-        self.set_canceled();
-        let_go(self.set_detached());
+        let mut out = MaybeUninit::<Result<T, Panic>>::uninit();
+        // SAFETY: the handle holds `TASK` and `out` matches `Result<T, Panic>`.
+        let has_output = unsafe {
+            cancel_and_detach_erased(self.ptr.as_ptr().cast_const(), out.as_mut_ptr().cast())
+        };
+        if has_output {
+            // SAFETY: `cancel_and_detach_erased` returns `true` only after writing `out`.
+            let_go(Some(unsafe { out.assume_init() }));
+        }
     }
 }
 

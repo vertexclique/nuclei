@@ -70,6 +70,7 @@ pub(crate) fn current_id() -> Option<Id> {
 }
 
 use self::raw::RawTask;
+pub(crate) use self::raw::{DetachedComplete, RawSched, RawSchedOps, concrete_raw_sched_ops};
 
 /// How a task came to be scheduled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +97,10 @@ impl ScheduleInfo {
 /// that thread may run the task to its end and free it, `self` included: an
 /// implementation then must not touch `self` again unless it took a
 /// reference to the task before the handoff (a [`Runnable::waker`]).
-pub(crate) unsafe trait Schedule {
+pub(crate) unsafe trait Schedule: Sized {
+    /// Concrete `F`-independent transition entry points for this schedule.
+    const RAW_OPS: RawSchedOps = RawSched::<Self>::OPS;
+
     fn schedule(&self, runnable: Runnable, info: ScheduleInfo);
 
     /// Drops the task's future (`drop` does), where and as the schedule

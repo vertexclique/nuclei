@@ -123,8 +123,12 @@ pub(crate) struct Pool {
 /// The schedule of a blocking job: into the pool's queue.
 struct PoolSched(Arc<Pool>);
 
+crate::rt::task::concrete_raw_sched_ops!(POOL_OPS, PoolSched);
+
 // SAFETY: the push is the last use of `self`.
 unsafe impl Schedule for PoolSched {
+    const RAW_OPS: crate::rt::task::RawSchedOps = POOL_OPS;
+
     fn schedule(&self, runnable: Runnable, _info: ScheduleInfo) {
         let pool = Arc::clone(&self.0);
         pool.submit(runnable);
@@ -179,7 +183,7 @@ impl Pool {
         T: Send + 'static,
     {
         let (runnable, task) = task::spawn(async move { f() }, PoolSched(Arc::clone(self)));
-        runnable.schedule();
+        self.submit(runnable);
         task
     }
 

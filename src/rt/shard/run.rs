@@ -61,6 +61,98 @@ pub(crate) enum Worked {
     Detached,
 }
 
+/// Type-erased single-poll callback for `block_on` and [`Shard::run_loop`]:
+/// returns `true` when the future returned `Poll::Ready` (having written its
+/// output to its caller's [`PollSlot`]), `false` on `Poll::Pending`.
+pub(crate) struct ErasedPoll<'a> {
+    data: *mut (),
+    poll: unsafe fn(*mut (), &mut Context<'_>) -> bool,
+    _borrow: core::marker::PhantomData<&'a mut ()>,
+}
+
+impl<'a> ErasedPoll<'a> {
+    /// Builds an [`ErasedPoll`] from a raw state pointer and poll function.
+    ///
+    /// # Safety
+    ///
+    /// `data` must stay valid for `'a` and uphold `poll`'s contract.
+    #[inline(always)]
+    pub(crate) unsafe fn from_raw(
+        data: *mut (),
+        poll: unsafe fn(*mut (), &mut Context<'_>) -> bool,
+    ) -> Self {
+        Self {
+            data,
+            poll,
+            _borrow: core::marker::PhantomData,
+        }
+    }
+
+    /// Polls the underlying future once.
+    #[inline(always)]
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+        // SAFETY: `self.data` is valid for `'a` and matches `self.poll`.
+        unsafe { (self.poll)(self.data, cx) }
+    }
+}
+
+/// Pinned stack storage pairing a `Future` with its `MaybeUninit` output slot,
+/// so [`Shard::block_on`] and `runtime::block_on` cross into non-generic code
+/// with no allocation and no vtable.
+pub(crate) struct PollSlot<F: Future> {
+    future: F,
+    output: core::mem::MaybeUninit<F::Output>,
+}
+
+impl<F: Future> PollSlot<F> {
+    #[inline(always)]
+    pub(crate) fn new(future: F) -> Self {
+        Self {
+            future,
+            output: core::mem::MaybeUninit::uninit(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn erased(self: Pin<&mut Self>) -> ErasedPoll<'_> {
+        unsafe fn poll_slot<F: Future>(data: *mut (), cx: &mut Context<'_>) -> bool {
+            // SAFETY: `data` points to the pinned `PollSlot<F>` borrowed for
+            // the lifetime of `ErasedPoll`; `future` is structurally pinned.
+            let slot = unsafe { &mut *data.cast::<PollSlot<F>>() };
+            // SAFETY: `PollSlot` stays pinned and `future` is never moved out.
+            let future = unsafe { Pin::new_unchecked(&mut slot.future) };
+            match future.poll(cx) {
+                Poll::Ready(value) => {
+                    slot.output.write(value);
+                    true
+                }
+                Poll::Pending => false,
+            }
+        }
+        // SAFETY: we never move `future` out of `self`; `PollSlot` stays
+        // pinned for the borrow's lifetime.
+        let ptr = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `ptr` stays valid for `'_` and matches `poll_slot::<F>`.
+        unsafe { ErasedPoll::from_raw(core::ptr::from_mut(ptr).cast(), poll_slot::<F>) }
+    }
+
+    /// Reads the completed output written when [`ErasedPoll::poll`] returned
+    /// `true`.
+    ///
+    /// # Safety
+    ///
+    /// The [`ErasedPoll`] created from `self` must have returned `true`
+    /// exactly once, initializing `output`.
+    #[inline(always)]
+    pub(crate) unsafe fn take_output(self: Pin<&mut Self>) -> F::Output {
+        // SAFETY: `future` is untouched and dropped in place when `PollSlot`
+        // drops; `output` is taken out once.
+        let slot = unsafe { self.get_unchecked_mut() };
+        // SAFETY: caller's contract.
+        unsafe { slot.output.assume_init_read() }
+    }
+}
+
 impl Shard {
     /// Polls a runnable's task.
     #[inline(always)]
@@ -73,27 +165,33 @@ impl Shard {
     /// Runs `future` to its end on this shard, running the shard's tasks,
     /// timers and poller between its polls; on the thread's own shard if this
     /// one is taken from the thread meanwhile.
+    #[cfg(test)]
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let mut slot = pin!(PollSlot::new(future));
+        let mut poll = slot.as_mut().erased();
+        self.block_on_erased(&mut poll);
+        // SAFETY: `block_on_erased` returns only after `poll` returned `true`.
+        unsafe { slot.as_mut().take_output() }
+    }
+
+    /// Non-generic core of [`block_on`](Self::block_on).
+    pub(crate) fn block_on_erased(&self, poll: &mut ErasedPoll<'_>) {
         crate::sync::internal::freeze_frames();
-        // Pinned before the nesting's closure, which then holds a reference.
-        let mut future = pin!(future);
         let unwinding = super::timers::ClearOnUnwind;
-        let output = context::deeper(self.limits.max_nesting, || {
+        context::deeper(self.limits.max_nesting, || {
             let signal = self.signal();
-            match self.run_loop(future.as_mut(), &signal) {
-                Ok(output) => {
+            match self.run_loop(poll, &signal) {
+                Ok(()) => {
                     // The poll that finished the future may have found the shard taken: it is
                     // another thread's then, and its cell keeps no waker of this call.
                     if !context::detached_from(&self.shared) {
                         self.keep_signal(signal);
                     }
-                    output
                 }
-                Err(Detached) => finish_on_own(future, &signal),
+                Err(Detached) => finish_on_own(poll, &signal),
             }
         });
         core::mem::forget(unwinding);
-        output
     }
 
     /// A worker's loop: until the shard stops, drains of its tasks, or is
@@ -106,14 +204,14 @@ impl Shard {
         // the operation would wait out `driver_interval` runs.
         self.count_again(self.since_drive());
         self.drive_or_report(Some(Duration::ZERO));
-        let stopped = pin!(self.shared.stopped());
+        let mut stopped = pin!(PollSlot::new(self.shared.stopped()));
         let signal = self.signal();
-        let mut stopped = stopped;
         // A timer's waker that panics as the loop fires it must not end the
         // worker and lose its shard: the loop runs again. Any other panic goes on.
         let ended = loop {
+            let mut poll = stopped.as_mut().erased();
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.run_loop(stopped.as_mut(), &signal)
+                self.run_loop(&mut poll, &signal)
             }));
             match ran {
                 Ok(ended) => break ended,
@@ -157,11 +255,8 @@ impl Shard {
     /// [`block_on`](Self::block_on) for a future already pinned and woken
     /// through `signal`, on this shard, a thread's own, entered for the
     /// outermost `block_on` of the thread; then leaves (see `going`).
-    pub(crate) fn run_then_leave<F: Future>(
-        &self,
-        mut future: Pin<&mut F>,
-        signal: &Arc<Signal>,
-    ) -> F::Output {
+    #[inline(always)]
+    pub(crate) fn run_then_leave_erased(&self, poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) {
         struct Leaving<'a>(&'a Shard);
         impl Drop for Leaving<'_> {
             fn drop(&mut self) {
@@ -172,25 +267,20 @@ impl Shard {
         let unwinding = super::timers::ClearOnUnwind;
         loop {
             // A thread's own shard is never taken: nobody watches it.
-            if let Ok(output) = self.run_loop(future.as_mut(), signal) {
+            if self.run_loop(poll, signal).is_ok() {
                 core::mem::forget(unwinding);
-                return output;
+                return;
             }
         }
     }
 
-    /// The loop: polls `future` when it is woken and, between its polls, runs
-    /// the shard's tasks, timers and poller, until `future` is ready or the
-    /// shard is taken from this thread. A poll may do both: it answers the
-    /// output, and a caller whose shard may be watched (`block_on`,
-    /// `run_worker`) looks at the take before it touches the shard
-    /// ([`context::detached_from`]); `run_then_leave`'s, a thread's own, is
-    /// never taken.
-    fn run_loop<F: Future>(
-        &self,
-        mut future: Pin<&mut F>,
-        signal: &Arc<Signal>,
-    ) -> Result<F::Output, Detached> {
+    /// The loop: polls `poll` when it is woken and, between its polls, runs
+    /// the shard's tasks, timers and poller, until `poll` is ready or the
+    /// shard is taken from this thread. A poll may do both: it answers `Ok(())`,
+    /// and a caller whose shard may be watched (`block_on`, `run_worker`) looks
+    /// at the take before it touches the shard ([`context::detached_from`]);
+    /// `run_then_leave_erased`'s, a thread's own, is never taken.
+    fn run_loop(&self, poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) -> Result<(), Detached> {
         let waker = Signal::waker(signal);
         let mut cx = Context::from_waker(&waker);
         // Turns in which the future woke itself and no task ran, and parks that backed out with
@@ -205,14 +295,14 @@ impl Shard {
                 && signal.woken.load(Ordering::Relaxed)
                 && signal.woken.swap(false, Ordering::SeqCst)
             {
-                let (poll, polled) = context::poll(&self.shared, || {
+                let (ready, polled) = context::poll(&self.shared, || {
                     let budget = crate::coop::enter();
-                    let poll = future.as_mut().poll(&mut cx);
+                    let ready = poll.poll(&mut cx);
                     crate::coop::leave(budget);
-                    poll
+                    ready
                 });
-                if let Poll::Ready(output) = poll {
-                    return Ok(output);
+                if ready {
+                    return Ok(());
                 }
                 if polled == Polled::Detached {
                     return Err(Detached);
@@ -492,7 +582,7 @@ impl Shard {
     clippy::panic,
     reason = "documented under `# Panics` of `block_on`: the thread's shard cannot start"
 )]
-fn finish_on_own<F: Future>(future: Pin<&mut F>, signal: &Arc<Signal>) -> F::Output {
+fn finish_on_own(poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) {
     let own = match context::own_shard() {
         Ok(own) => own,
         Err(err) => panic!("this thread's shard could not start: {err}"),
@@ -505,5 +595,5 @@ fn finish_on_own<F: Future>(future: Pin<&mut F>, signal: &Arc<Signal>) -> F::Out
         .map(|inner| crate::rt::paused::Guest::enter(inner, &own.shared));
     #[cfg(port)]
     own.take_port_back();
-    own.run_then_leave(future, signal)
+    own.run_then_leave_erased(poll, signal);
 }

@@ -7,11 +7,13 @@
 //! as it is.
 
 use core::future::Future;
-use core::pin::pin;
-use core::task::Poll;
+use core::pin::Pin;
+use core::task::Context;
 use std::sync::atomic::Ordering;
 
 use super::Inner;
+use crate::rt::shard::run::ErasedPoll;
+use crate::sync::Notified;
 
 impl Inner {
     /// A task of this runtime panicked, and the runtime shuts down on that.
@@ -25,23 +27,45 @@ impl Inner {
     }
 }
 
-/// `future`, which panics instead once a task of `inner` panicked.
-pub(super) async fn watched<F: Future>(inner: &Inner, future: F) -> F::Output {
-    let mut notified = pin!(inner.on_panic.notified());
-    let mut future = pin!(future);
-    core::future::poll_fn(|cx| {
-        if inner.panicked.load(Ordering::Acquire) {
-            shut_down();
+/// Non-generic wrapper around an [`ErasedPoll`] that panics once a task of
+/// `inner` panicked.
+pub(super) struct Watched<'a, 'b, 'c> {
+    inner: &'a Inner,
+    notified: Pin<&'b mut Notified<'a>>,
+    poll: &'b mut ErasedPoll<'c>,
+}
+
+impl<'a, 'b, 'c> Watched<'a, 'b, 'c> {
+    pub(super) fn new(
+        inner: &'a Inner,
+        notified: Pin<&'b mut Notified<'a>>,
+        poll: &'b mut ErasedPoll<'c>,
+    ) -> Self {
+        Self {
+            inner,
+            notified,
+            poll,
         }
-        if let Poll::Ready(output) = future.as_mut().poll(cx) {
-            return Poll::Ready(output);
+    }
+
+    pub(super) fn erased(&mut self) -> ErasedPoll<'_> {
+        unsafe fn poll_watched(data: *mut (), cx: &mut Context<'_>) -> bool {
+            // SAFETY: `data` points to `Watched` alive for the run.
+            let state = unsafe { &mut *data.cast::<Watched<'_, '_, '_>>() };
+            if state.inner.panicked.load(Ordering::Acquire) {
+                shut_down();
+            }
+            if state.poll.poll(cx) {
+                return true;
+            }
+            if state.notified.as_mut().poll(cx).is_ready() {
+                shut_down();
+            }
+            false
         }
-        if notified.as_mut().poll(cx).is_ready() {
-            shut_down();
-        }
-        Poll::Pending
-    })
-    .await
+        // SAFETY: `self` stays valid for `'_` and matches `poll_watched`.
+        unsafe { ErasedPoll::from_raw(core::ptr::from_mut(self).cast(), poll_watched) }
+    }
 }
 
 #[cold]

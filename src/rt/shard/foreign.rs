@@ -20,14 +20,13 @@
 //! The deadlines of the wheels kept aside are not published to their
 //! runtime's paused clock: this shard is no member of it.
 
-use core::future::Future;
-use core::pin::{Pin, pin};
-use core::task::{Context, Poll};
+use core::task::Context;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use super::Shard;
+use super::run::ErasedPoll;
 use crate::rt::context;
 use crate::rt::runtime::Inner;
 use crate::time::wheel::Wheel;
@@ -113,30 +112,44 @@ impl Shard {
         self.serving.set(core::ptr::null());
     }
 
-    /// Runs `future`, of runtime `inner` that the call found as `found`, to its end
+    /// Runs `poll`, of runtime `inner` that the call found as `found`, to its end
     /// nested on this shard, under the runtime the shard serves.
     #[inline(never)]
-    pub(crate) fn block_on_nested<F: Future>(
+    pub(crate) fn block_on_nested(
         &self,
-        future: F,
+        poll: &mut ErasedPoll<'_>,
         found: Option<&Arc<Inner>>,
         inner: &Arc<Inner>,
-    ) -> F::Output {
+    ) {
         let _aside = Aside::enter(self);
         match self.serving(found, inner) {
-            Serving::Same => self.block_on(future),
-            Serving::Other(served) => self.block_on_foreign(future, &served, inner),
+            Serving::Same => self.block_on_erased(poll),
+            Serving::Other(served) => self.block_on_foreign(poll, &served, inner),
         }
     }
 
-    /// Runs `future`, of runtime `inner`, to its end on this shard, which
+    /// Runs `poll`, of runtime `inner`, to its end on this shard, which
     /// `outer`'s `block_on` serves.
-    pub(crate) fn block_on_foreign<F: Future>(
+    pub(crate) fn block_on_foreign(
         &self,
-        future: F,
+        poll: &mut ErasedPoll<'_>,
         outer: &Arc<Inner>,
         inner: &Arc<Inner>,
-    ) -> F::Output {
+    ) {
+        struct ForeignPoll<'a, 'b> {
+            shard: &'a Shard,
+            at: Option<usize>,
+            inner: &'a Arc<Inner>,
+            poll: &'a mut ErasedPoll<'b>,
+        }
+        unsafe fn poll_foreign(data: *mut (), cx: &mut Context<'_>) -> bool {
+            // SAFETY: `data` points to `ForeignPoll` alive for the nested run.
+            let state = unsafe { &mut *data.cast::<ForeignPoll<'_, '_>>() };
+            state
+                .shard
+                .poll_inside(state.at, state.inner, state.poll, cx)
+        }
+
         // A watched shard may be taken in a poll: its wheels stay in place.
         let side = (!context::watched()).then(|| self.side_for(inner));
         let at = side.map(|(at, _)| at);
@@ -144,10 +157,16 @@ impl Shard {
         // The loop belongs to the runtime the shard serves.
         let _outer = context::set_runtime(outer);
         let _serving = ServingSet::enter(self, outer);
-        let mut future = pin!(future);
-        self.block_on(core::future::poll_fn(|cx| {
-            self.poll_inside(at, inner, future.as_mut(), cx)
-        }))
+        let mut state = ForeignPoll {
+            shard: self,
+            at,
+            inner,
+            poll,
+        };
+        // SAFETY: `state` outlives `block_on_erased` and matches `poll_foreign`.
+        let mut erased =
+            unsafe { ErasedPoll::from_raw(core::ptr::from_mut(&mut state).cast(), poll_foreign) };
+        self.block_on_erased(&mut erased);
     }
 
     /// The wheels for a nested frame of `inner`: those of a frame of it still
@@ -185,16 +204,16 @@ impl Shard {
     }
 
     /// One poll of the nested future under its own runtime and wheels.
-    fn poll_inside<F: Future>(
+    fn poll_inside(
         &self,
         at: Option<usize>,
         inner: &Arc<Inner>,
-        future: Pin<&mut F>,
+        poll: &mut ErasedPoll<'_>,
         cx: &mut Context<'_>,
-    ) -> Poll<F::Output> {
+    ) -> bool {
         let _runtime = context::set_runtime(inner);
         let _swapped = at.map(|at| Swapped::enter(self, at));
-        future.poll(cx)
+        poll.poll(cx)
     }
 
     /// Swaps the wheels in place with the ones of `side[at]`.

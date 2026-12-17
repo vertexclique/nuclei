@@ -87,6 +87,14 @@ impl Sleep {
     pub fn reset(self: Pin<&mut Self>, deadline: impl Into<Instant>) {
         self.get_mut().timer.reset(deadline.into());
     }
+
+    /// Out-of-line poll used by [`Timeout`](super::Timeout) after its inner
+    /// future returned `Pending`, so `Timeout<F>::poll` does not inline the
+    /// timer fast-path machinery into every future `F`.
+    #[inline(never)]
+    pub(super) fn poll_timeout(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.timer.poll(cx)
+    }
 }
 
 impl Future for Sleep {

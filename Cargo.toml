@@ -72,6 +72,10 @@ libc = { version = "0.2" }
 # loom's mocks in the crate's own unit tests (`sync::loom_tests`, the runtime's
 # `loom_tests`); loom is never a dependency of the crate itself.
 [target.'cfg(loom)'.dev-dependencies]
+# generator 0.8.14+ force-unwinds suspended coroutines during a panic, which
+# drops loom's primitives outside the loom scheduler on deadlock calibration
+# tests and aborts.
+generator = ">=0.8, <=0.8.13"
 loom = "0.7"
 
 [dev-dependencies]

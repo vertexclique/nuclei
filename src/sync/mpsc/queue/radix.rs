@@ -89,6 +89,7 @@ enum Reached<'a, T> {
     Missing,
 }
 
+#[repr(C)]
 struct Cell<T> {
     /// The value is written: stored once by its send.
     ready: AtomicBool,
@@ -202,8 +203,9 @@ struct Head<T> {
     /// The lowest position not taken: written by the receiver only, read by
     /// [`Radix::len`].
     pos: AtomicU64,
-    /// The leaf of that position and its number; the receiver's alone.
-    leaf: UnsafeCell<(*mut Leaf<T>, u64)>,
+    /// The leaf of that position (stored as its `Header` prefix) and its
+    /// number; the receiver's alone.
+    leaf: UnsafeCell<(*mut Header, u64)>,
     /// The values taken past the head: bit `k` for position `pos + k` (bit 0
     /// is never set); the receiver's alone, read by [`Radix::len`] as a count.
     ahead: AtomicU64,
@@ -232,6 +234,313 @@ unsafe impl<T: Send> Send for Radix<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for Radix<T> {}
 
+/// Initializes the root inner node and first leaf for a queue starting at
+/// `start`, without monomorphizing tree setup per `T`.
+#[inline(never)]
+fn init_tree(start: u64, make_leaf: fn() -> *mut Header) -> (*mut Header, *mut Header) {
+    let level = (1..MAX_LEVEL)
+        .find(|&level| start / CELLS < span(level))
+        .unwrap_or(MAX_LEVEL);
+    let root_raw = Inner::alloc(level);
+    let root = Atomic::new(root_raw);
+    let guard = pin();
+    let first = leaf_header(&root, start / CELLS, Some(make_leaf), &guard).cast_mut();
+    // SAFETY: nobody else reaches `root`; extract its raw pointer without
+    // retiring it.
+    let root_ptr = unsafe { root.load_unprotected(Ordering::Relaxed, &guard) }.as_raw();
+    drop(guard);
+    (root_ptr, first)
+}
+
+/// The leaf of number `n` as its `Header` prefix, made via `make_leaf` where
+/// missing when `Some`, else `null` when a node on its path is not there yet.
+fn leaf_header(
+    root: &Atomic<Header>,
+    n: u64,
+    make_leaf: Option<fn() -> *mut Header>,
+    guard: &Guard,
+) -> *const Header {
+    let Some(mut node) = root_for(root, n, make_leaf.is_some(), guard) else {
+        return ptr::null();
+    };
+    loop {
+        // SAFETY: an inner node loaded while reachable (the root, or a
+        // child on the path of a leaf the receiver has not passed).
+        let inner = unsafe { &*node.cast::<Inner>() };
+        let level = inner.level;
+        let index = ((n >> (FAN_BITS * (level - 1))) as usize) & (FAN - 1);
+        let child = child_node(&inner.children[index], level - 1, make_leaf, guard);
+        if child.is_null() || level == 1 {
+            return child;
+        }
+        node = child;
+    }
+}
+
+/// The root, grown (if `make`) until it spans leaf `n`; `None` when it
+/// does not and `make` is false.
+fn root_for(root: &Atomic<Header>, n: u64, make: bool, guard: &Guard) -> Option<*const Header> {
+    loop {
+        let cur = root.load(Ordering::SeqCst, guard);
+        // SAFETY: the root is never retired while it is the root, and the
+        // guard keeps one it loaded as the root.
+        let level = unsafe { (*cur.as_raw().cast::<Inner>()).level };
+        if n < span(level) {
+            return Some(cur.as_raw());
+        }
+        if !make {
+            return None;
+        }
+        grow_root(root, cur, level, guard);
+    }
+}
+
+/// Swaps in a root one level above `cur`, of `level`, unless another
+/// send grew it first. Rare, so out of line.
+#[cold]
+#[inline(never)]
+fn grow_root(root: &Atomic<Header>, cur: Ptr<'_, Header>, level: u32, guard: &Guard) {
+    let higher = Inner::alloc(level + 1);
+    // SAFETY: unpublished; its first child is the root it would replace,
+    // which spans leaves 0 to `span(level)`.
+    unsafe { (*higher.cast::<Inner>()).children[0].store(cur, Ordering::Relaxed) };
+    // SAFETY: a fresh node, swapped in once.
+    let higher_ptr = unsafe { Ptr::from_raw(higher) };
+    if root
+        .compare_exchange(cur, higher_ptr, Ordering::SeqCst, Ordering::SeqCst, guard)
+        .is_err()
+    {
+        // Another send grew it: this one was never seen.
+        // SAFETY: unpublished; its child is not its own.
+        unsafe { free_inner(higher) };
+    }
+}
+
+/// The child in `slot`, a node of `level` (0: a leaf), made if missing
+/// and `make_leaf` is `Some`; null if missing and `None`.
+fn child_node(
+    slot: &Atomic<Header>,
+    level: u32,
+    make_leaf: Option<fn() -> *mut Header>,
+    guard: &Guard,
+) -> *const Header {
+    let found = slot.load(Ordering::SeqCst, guard);
+    if !found.is_null() {
+        return found.as_raw();
+    }
+    let Some(make_leaf) = make_leaf else {
+        return ptr::null();
+    };
+    make_child_node(slot, level, make_leaf, guard)
+}
+
+/// The missing child in `slot`, a node of `level`, made now (or the one
+/// another send made first): once per node, so out of line.
+#[cold]
+#[inline(never)]
+fn make_child_node(
+    slot: &Atomic<Header>,
+    level: u32,
+    make_leaf: fn() -> *mut Header,
+    guard: &Guard,
+) -> *const Header {
+    let fresh = if level == 0 {
+        make_leaf()
+    } else {
+        Inner::alloc(level)
+    };
+    // SAFETY: a fresh node, and the null pointer the swap expects.
+    let (fresh_ptr, none) = unsafe { (Ptr::from_raw(fresh), Ptr::from_raw(ptr::null_mut())) };
+    if slot
+        .compare_exchange(none, fresh_ptr, Ordering::SeqCst, Ordering::SeqCst, guard)
+        .is_err()
+    {
+        // SAFETY: unpublished, and empty.
+        unsafe { ((*fresh).free)(fresh) };
+    }
+    // Loaded, not taken from the swap, so the guard protects it.
+    slot.load(Ordering::SeqCst, guard).as_raw()
+}
+
+/// Moves the head's leaf on from leaf `number` to the head's, retiring
+/// the leaves it leaves; `None` while the next leaf is not made yet.
+///
+/// # Safety
+///
+/// The caller is the receiver.
+#[inline(never)]
+unsafe fn move_head_leaf_erased(
+    root: &Atomic<Header>,
+    cache: &UnsafeCell<(*mut Header, u64)>,
+    head: u64,
+    mut number: u64,
+) -> Option<*mut Header> {
+    let guard = pin();
+    let mut leaf = ptr::null_mut();
+    while head / CELLS != number {
+        let next = leaf_header(root, number + 1, None, &guard);
+        if next.is_null() {
+            return None;
+        }
+        // SAFETY: the head is past every position of leaf `number`, each
+        // taken, and leaf `number + 1` exists.
+        unsafe { leave_leaf(root, number, &guard) };
+        (leaf, number) = (next.cast_mut(), number + 1);
+        // SAFETY: the caller's contract.
+        unsafe { *cache.get() = (leaf, number) };
+    }
+    Some(leaf)
+}
+
+/// The receiver is done with leaf `number`: retires that leaf and every
+/// inner node whose span ends with it.
+///
+/// # Safety
+///
+/// The caller is the receiver, every value of leaf `number` is taken, and
+/// leaf `number + 1` exists.
+unsafe fn leave_leaf(root: &Atomic<Header>, number: u64, guard: &Guard) {
+    let mut node = root.load(Ordering::SeqCst, guard).as_raw();
+    let mut ended: [*mut Header; MAX_LEVEL as usize + 1] =
+        [ptr::null_mut(); MAX_LEVEL as usize + 1];
+    let mut count = 0;
+    loop {
+        // SAFETY: on the path of a leaf not retired yet: linked, and
+        // retired by this end alone.
+        let inner = unsafe { &*node.cast::<Inner>() };
+        let level = inner.level;
+        let index = ((number >> (FAN_BITS * (level - 1))) as usize) & (FAN - 1);
+        // SAFETY: as above; this end alone retires these nodes.
+        let child =
+            unsafe { inner.children[index].load_unprotected(Ordering::Acquire, guard) }.as_raw();
+        if level == 1 {
+            ended[count] = child;
+            count += 1;
+            break;
+        }
+        // The child of `level - 1` ends with this leaf when the leaf is the
+        // last of its span.
+        if (number + 1).is_multiple_of(span(level - 1)) {
+            ended[count] = child;
+            count += 1;
+        }
+        node = child;
+    }
+    for &node in &ended[..count] {
+        // SAFETY: every value under it is taken and every send into it
+        // returned; no send descends into its span from now on. Retired
+        // once: a span ends once.
+        unsafe { retire_reclaimable(node) };
+    }
+}
+
+/// Updates the receiver's `pos` and `ahead` after taking position `pos`.
+///
+/// # Safety
+///
+/// The caller is the receiver.
+unsafe fn taken_pos(head_pos: &AtomicU64, head_ahead: &AtomicU64, head: u64, pos: u64) {
+    let mut ahead = head_ahead.load(Ordering::Relaxed);
+    if pos != head {
+        head_ahead.store(ahead | (1 << (pos - head)), Ordering::Relaxed);
+        return;
+    }
+    let mut next = head + 1;
+    ahead >>= 1;
+    while ahead & 1 != 0 {
+        next += 1;
+        ahead >>= 1;
+    }
+    head_ahead.store(ahead, Ordering::Relaxed);
+    head_pos.store(next, Ordering::Relaxed);
+}
+
+/// Non-generic core of [`Radix::take_past`]: inspects `Cell<T>::ready` at
+/// offset 0 of each `#[repr(C)] Cell<T>` without monomorphizing per `T`,
+/// calls `read_cell` to move the value into `out` while `guard` is pinned,
+/// and updates `head_pos`/`head_ahead`.
+///
+/// # Safety
+///
+/// The caller is the receiver; `cells_offset` and `cell_stride` match
+/// `Leaf<T>` and `#[repr(C)] Cell<T>`; `read_cell` reads a ready `Cell<T>`
+/// into `out`.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "type-erased radix search takes fields and layout directly to avoid monomorphizing per T"
+)]
+unsafe fn take_past_erased(
+    tail: &AtomicU64,
+    root: &Atomic<Header>,
+    head_pos: &AtomicU64,
+    head_ahead: &AtomicU64,
+    head_leaf: (*mut Header, u64),
+    head: u64,
+    cells_offset: usize,
+    cell_stride: usize,
+    read_cell: unsafe fn(*const u8, *mut ()),
+    out: *mut (),
+) -> bool {
+    let cell_at = |leaf: *const Header, pos: u64| -> *const u8 {
+        let idx = (pos % CELLS) as usize;
+        // SAFETY: `leaf` is a live `Leaf<T>` with `cells` at `cells_offset`
+        // and `idx < CELLS`.
+        unsafe { leaf.cast::<u8>().add(cells_offset + idx * cell_stride) }
+    };
+    let is_ready = |cell: *const u8| -> bool {
+        // SAFETY: `ready: AtomicBool` is at offset 0 of `#[repr(C)] Cell<T>`.
+        unsafe { (*cell.cast::<AtomicBool>()).load(Ordering::SeqCst) }
+    };
+
+    let ahead = head_ahead.load(Ordering::Relaxed);
+    if ahead & 0b10 == 0 {
+        let next = head + 1;
+        let next_leaf = if next / CELLS == head_leaf.1 {
+            head_leaf.0.cast_const()
+        } else {
+            leaf_header(root, next / CELLS, None, &pin())
+        };
+        if next_leaf.is_null() || !is_ready(cell_at(next_leaf, next)) {
+            return false;
+        }
+    }
+    // SeqCst: in the wake handshake, as the cells' marks (see `push`).
+    let tail = tail.load(Ordering::SeqCst);
+    if tail <= head + 1 {
+        return false;
+    }
+    let guard = pin();
+    let ready = |pos: u64| -> Option<*const u8> {
+        let leaf = leaf_header(root, pos / CELLS, None, &guard);
+        if leaf.is_null() {
+            return None;
+        }
+        let cell = cell_at(leaf, pos);
+        is_ready(cell).then_some(cell)
+    };
+    let end = tail.min(head + WINDOW);
+    let Some(found) =
+        (head + 1..end).find(|&pos| ahead & (1 << (pos - head)) == 0 && ready(pos).is_some())
+    else {
+        return false;
+    };
+    // Read ready, it makes visible every value its sender wrote before:
+    // one that came ready before it in claim order comes out first.
+    let pos = (head..found)
+        .find(|&pos| (pos == head || ahead & (1 << (pos - head)) == 0) && ready(pos).is_some())
+        .unwrap_or(found);
+    let Some(cell) = ready(pos) else {
+        return false;
+    };
+    // SAFETY: ready, and not taken: marked below, so moved out once.
+    unsafe { read_cell(cell, out) };
+    drop(guard);
+    // SAFETY: the caller's contract.
+    unsafe { taken_pos(head_pos, head_ahead, head, pos) };
+    true
+}
+
 impl<T> Radix<T> {
     pub(in crate::sync::mpsc) fn new() -> Self {
         Self::starting_at(0)
@@ -243,27 +552,19 @@ impl<T> Radix<T> {
     /// roots would hang on, spanning only leaves before `start`, which no
     /// receiver passes and so none retires.
     pub(super) fn starting_at(start: u64) -> Self {
-        let level = (1..MAX_LEVEL)
-            .find(|&level| start / CELLS < span(level))
-            .unwrap_or(MAX_LEVEL);
-        let queue = Self {
+        let (root, first) = init_tree(start, Leaf::<T>::alloc);
+        Self {
             tail: CachePadded::new(AtomicU64::new(start)),
-            root: CachePadded::new(Atomic::new(Inner::alloc(level))),
+            root: CachePadded::new(Atomic::new(root)),
             head: CachePadded::new(Head {
                 pos: AtomicU64::new(start),
-                leaf: UnsafeCell::new((ptr::null_mut(), 0)),
+                leaf: UnsafeCell::new((first, start / CELLS)),
                 ahead: AtomicU64::new(0),
                 stash: Stash::new(),
                 saved: UnsafeCell::new(0),
             }),
             _values: PhantomData,
-        };
-        let guard = pin();
-        let first = queue.leaf(start / CELLS, true, &guard);
-        // SAFETY: nobody else reaches the queue yet.
-        unsafe { *queue.head.leaf.get() = (first.cast_mut(), start / CELLS) };
-        drop(guard);
-        queue
+        }
     }
 
     /// Appends `value`. Wait-free: see the module.
@@ -278,7 +579,8 @@ impl<T> Radix<T> {
 
     /// Writes `value` into position `pos`, which this send claimed.
     fn write(&self, pos: u64, value: T, guard: &Guard) {
-        let leaf = self.leaf(pos / CELLS, true, guard);
+        let leaf =
+            leaf_header(&self.root, pos / CELLS, Some(Leaf::<T>::alloc), guard).cast::<Leaf<T>>();
         // SAFETY: `leaf` was made or found on this position's path, which the
         // receiver has not passed (this position is not written yet), so it
         // was reachable when loaded and the guard keeps it.
@@ -288,100 +590,6 @@ impl<T> Radix<T> {
         unsafe { cell.value.get().write(MaybeUninit::new(value)) };
         // SeqCst: the first half of the channel's wake handshake.
         cell.ready.store(true, Ordering::SeqCst);
-    }
-
-    /// The leaf of number `n`, made where missing if `make`, else `null` when
-    /// a node on its path is not there yet.
-    fn leaf(&self, n: u64, make: bool, guard: &Guard) -> *const Leaf<T> {
-        let Some(mut node) = self.root_for(n, make, guard) else {
-            return ptr::null();
-        };
-        loop {
-            // SAFETY: an inner node loaded while reachable (the root, or a
-            // child on the path of a leaf the receiver has not passed).
-            let inner = unsafe { &*node.cast::<Inner>() };
-            let level = inner.level;
-            let index = ((n >> (FAN_BITS * (level - 1))) as usize) & (FAN - 1);
-            let child = Self::child(&inner.children[index], level - 1, make, guard);
-            if child.is_null() || level == 1 {
-                return child.cast();
-            }
-            node = child;
-        }
-    }
-
-    /// The root, grown (if `make`) until it spans leaf `n`; `None` when it
-    /// does not and `make` is false. At most `MAX_LEVEL` turns: each one that
-    /// does not return saw the root's level rise.
-    fn root_for(&self, n: u64, make: bool, guard: &Guard) -> Option<*const Header> {
-        loop {
-            let root = self.root.load(Ordering::SeqCst, guard);
-            // SAFETY: the root is never retired while it is the root, and the
-            // guard keeps one it loaded as the root.
-            let level = unsafe { (*root.as_raw().cast::<Inner>()).level };
-            if n < span(level) {
-                return Some(root.as_raw());
-            }
-            if !make {
-                return None;
-            }
-            self.grow(root, level, guard);
-        }
-    }
-
-    /// Swaps in a root one level above `root`, of `level`, unless another
-    /// send grew it first. Rare, so out of line.
-    #[cold]
-    #[inline(never)]
-    fn grow(&self, root: Ptr<'_, Header>, level: u32, guard: &Guard) {
-        let higher = Inner::alloc(level + 1);
-        // SAFETY: unpublished; its first child is the root it would replace,
-        // which spans leaves 0 to `span(level)`.
-        unsafe { (*higher.cast::<Inner>()).children[0].store(root, Ordering::Relaxed) };
-        // SAFETY: a fresh node, swapped in once.
-        let higher_ptr = unsafe { Ptr::from_raw(higher) };
-        if self
-            .root
-            .compare_exchange(root, higher_ptr, Ordering::SeqCst, Ordering::SeqCst, guard)
-            .is_err()
-        {
-            // Another send grew it: this one was never seen.
-            // SAFETY: unpublished; its child is not its own.
-            unsafe { free_inner(higher) };
-        }
-    }
-
-    /// The child in `slot`, a node of `level` (0: a leaf), made if missing
-    /// and `make`; null if missing and not.
-    fn child(slot: &Atomic<Header>, level: u32, make: bool, guard: &Guard) -> *const Header {
-        let found = slot.load(Ordering::SeqCst, guard);
-        if !found.is_null() || !make {
-            return found.as_raw();
-        }
-        Self::make_child(slot, level, guard)
-    }
-
-    /// The missing child in `slot`, a node of `level`, made now (or the one
-    /// another send made first): once per node, so out of line.
-    #[cold]
-    #[inline(never)]
-    fn make_child(slot: &Atomic<Header>, level: u32, guard: &Guard) -> *const Header {
-        let fresh = if level == 0 {
-            Leaf::<T>::alloc()
-        } else {
-            Inner::alloc(level)
-        };
-        // SAFETY: a fresh node, and the null pointer the swap expects.
-        let (fresh_ptr, none) = unsafe { (Ptr::from_raw(fresh), Ptr::from_raw(ptr::null_mut())) };
-        if slot
-            .compare_exchange(none, fresh_ptr, Ordering::SeqCst, Ordering::SeqCst, guard)
-            .is_err()
-        {
-            // SAFETY: unpublished, and empty.
-            unsafe { ((*fresh).free)(fresh) };
-        }
-        // Loaded, not taken from the swap, so the guard protects it.
-        slot.load(Ordering::SeqCst, guard).as_raw()
     }
 
     /// Takes the oldest value ready, without waiting: the put-back value
@@ -406,7 +614,7 @@ impl<T> Radix<T> {
                     // moves past it below, so it is moved out once.
                     let value = unsafe { cell.value.get().read().assume_init() };
                     // SAFETY: the caller's contract.
-                    unsafe { self.taken(head, head) };
+                    unsafe { taken_pos(&self.head.pos, &self.head.ahead, head, head) };
                     return Popped::Value(value);
                 }
             }
@@ -450,7 +658,7 @@ impl<T> Radix<T> {
             return unsafe { self.off_leaf(head, number) };
         }
         // SAFETY: the head's leaf is retired by this end alone, and not yet.
-        Reached::Cell(unsafe { &(*leaf).cells[(head % CELLS) as usize] })
+        Reached::Cell(unsafe { &(*leaf.cast::<Leaf<T>>()).cells[(head % CELLS) as usize] })
     }
 
     /// The head is off the cached leaf: the cache is diverted for a put-back
@@ -476,39 +684,13 @@ impl<T> Radix<T> {
             unsafe { (*self.head.leaf.get()).0 }
         } else {
             // SAFETY: the caller's contract.
-            match unsafe { self.move_head_leaf(head, number) } {
+            match unsafe { move_head_leaf_erased(&self.root, &self.head.leaf, head, number) } {
                 Some(leaf) => leaf,
                 None => return Reached::Missing,
             }
         };
         // SAFETY: the head's leaf is retired by this end alone, and not yet.
-        Reached::Cell(unsafe { &(*leaf).cells[(head % CELLS) as usize] })
-    }
-
-    /// Moves the head's leaf on from leaf `number` to the head's, retiring
-    /// the leaves it leaves; `None` while the next leaf is not made yet. Once
-    /// per leaf, so out of line.
-    ///
-    /// # Safety
-    ///
-    /// The caller is the receiver.
-    #[inline(never)]
-    unsafe fn move_head_leaf(&self, head: u64, mut number: u64) -> Option<*mut Leaf<T>> {
-        let guard = pin();
-        let mut leaf = ptr::null_mut();
-        while head / CELLS != number {
-            let next = self.leaf(number + 1, false, &guard);
-            if next.is_null() {
-                return None;
-            }
-            // SAFETY: the head is past every position of leaf `number`, each
-            // taken, and leaf `number + 1` exists.
-            unsafe { self.leave(number, &guard) };
-            (leaf, number) = (next.cast_mut(), number + 1);
-            // SAFETY: the caller's contract.
-            unsafe { *self.head.leaf.get() = (leaf, number) };
-        }
-        Some(leaf)
+        Reached::Cell(unsafe { &(*leaf.cast::<Leaf<T>>()).cells[(head % CELLS) as usize] })
     }
 
     /// The head's cell is not ready: takes the first ready value past it,
@@ -519,136 +701,33 @@ impl<T> Radix<T> {
     /// The caller is the receiver.
     #[inline(never)]
     unsafe fn take_past(&self, head: u64) -> Option<T> {
-        let ahead = self.head.ahead.load(Ordering::Relaxed);
-        // A queue run down to its head has nothing after it: only a value
-        // written past the head (or one taken past it before) says the head is
-        // stalled, and the look past it is worth the tail's word, which every
-        // send writes.
-        // SAFETY: the caller's contract.
-        if ahead & 0b10 == 0 && !unsafe { self.next_ready(head) } {
-            return None;
+        unsafe fn read_cell<T>(cell: *const u8, out: *mut ()) {
+            // SAFETY: `cell` points to a ready `Cell<T>` protected by the
+            // caller's guard, and `out` is uninitialized `T` storage.
+            let cell = unsafe { &*cell.cast::<Cell<T>>() };
+            // SAFETY: the value is written and moved out once.
+            unsafe { out.cast::<T>().write(cell.value.get().read().assume_init()) };
         }
-        // SeqCst: in the wake handshake, as the cells' marks (see `push`).
-        let tail = self.tail.load(Ordering::SeqCst);
-        if tail <= head + 1 {
-            return None;
-        }
-        let guard = pin();
-        let ready = |pos: u64| {
-            let leaf = self.leaf(pos / CELLS, false, &guard);
-            // SAFETY: a leaf the head has not passed, so not retired (this end
-            // alone retires leaves).
-            (!leaf.is_null())
-                .then(|| unsafe { &(*leaf).cells[(pos % CELLS) as usize] })
-                .filter(|cell| cell.ready.load(Ordering::SeqCst))
+        let mut out = MaybeUninit::<T>::uninit();
+        // SAFETY: the caller is the receiver; layout constants match `Leaf<T>`.
+        let head_leaf = unsafe { *self.head.leaf.get() };
+        // SAFETY: as above.
+        let found = unsafe {
+            take_past_erased(
+                &self.tail,
+                &self.root,
+                &self.head.pos,
+                &self.head.ahead,
+                head_leaf,
+                head,
+                core::mem::offset_of!(Leaf<T>, cells),
+                core::mem::size_of::<Cell<T>>(),
+                read_cell::<T>,
+                out.as_mut_ptr().cast(),
+            )
         };
-        let end = tail.min(head + WINDOW);
-        let found = (head + 1..end)
-            .find(|&pos| ahead & (1 << (pos - head)) == 0 && ready(pos).is_some())?;
-        // Read ready, it makes visible every value its sender wrote before:
-        // one that came ready before it in claim order comes out first.
-        let pos = (head..found)
-            .find(|&pos| (pos == head || ahead & (1 << (pos - head)) == 0) && ready(pos).is_some())
-            .unwrap_or(found);
-        let cell = ready(pos)?;
-        // SAFETY: ready, and not taken: marked below, so moved out once.
-        let value = unsafe { cell.value.get().read().assume_init() };
-        drop(guard);
-        // SAFETY: the caller's contract.
-        unsafe { self.taken(head, pos) };
-        Some(value)
-    }
-
-    /// Whether the value of the position after `head` is written: from the
-    /// head's leaf when it is there, else from the next leaf, if made.
-    ///
-    /// # Safety
-    ///
-    /// The caller is the receiver.
-    unsafe fn next_ready(&self, head: u64) -> bool {
-        let next = head + 1;
-        // SAFETY: the caller's contract: the head's leaf is ours.
-        let (leaf, number) = unsafe { *self.head.leaf.get() };
-        let leaf = if next / CELLS == number {
-            leaf.cast_const()
-        } else {
-            self.leaf(next / CELLS, false, &pin())
-        };
-        // SAFETY: a leaf the head has not passed, so not retired (this end
-        // alone retires leaves). SeqCst: the receiver's look, as the head's.
-        !leaf.is_null()
-            && unsafe { &(*leaf).cells[(next % CELLS) as usize] }
-                .ready
-                .load(Ordering::SeqCst)
-    }
-
-    /// The value of `pos` was taken, the head being `head`: the head moves on
-    /// past it and every mark after it, or `pos` is marked.
-    ///
-    /// # Safety
-    ///
-    /// The caller is the receiver.
-    unsafe fn taken(&self, head: u64, pos: u64) {
-        let mut ahead = self.head.ahead.load(Ordering::Relaxed);
-        if pos != head {
-            self.head
-                .ahead
-                .store(ahead | (1 << (pos - head)), Ordering::Relaxed);
-            return;
-        }
-        let mut next = head + 1;
-        ahead >>= 1;
-        while ahead & 1 != 0 {
-            next += 1;
-            ahead >>= 1;
-        }
-        self.head.ahead.store(ahead, Ordering::Relaxed);
-        self.head.pos.store(next, Ordering::Relaxed);
-    }
-
-    /// The receiver is done with leaf `number`: it retires that leaf and every
-    /// inner node whose span ends with it, found on the leaf's path (still
-    /// linked: the next leaf is on another, and a root it ends is a root no
-    /// more, since that next leaf lies past it).
-    ///
-    /// # Safety
-    ///
-    /// The caller is the receiver, every value of leaf `number` is taken, and
-    /// leaf `number + 1` exists.
-    unsafe fn leave(&self, number: u64, guard: &Guard) {
-        let root = self.root.load(Ordering::SeqCst, guard).as_raw();
-        let mut node = root;
-        let mut ended: [*mut Header; MAX_LEVEL as usize + 1] =
-            [ptr::null_mut(); MAX_LEVEL as usize + 1];
-        let mut count = 0;
-        loop {
-            // SAFETY: on the path of a leaf not retired yet: linked, and
-            // retired by this end alone.
-            let inner = unsafe { &*node.cast::<Inner>() };
-            let level = inner.level;
-            let index = ((number >> (FAN_BITS * (level - 1))) as usize) & (FAN - 1);
-            // SAFETY: as above; this end alone retires these nodes.
-            let child = unsafe { inner.children[index].load_unprotected(Ordering::Acquire, guard) }
-                .as_raw();
-            if level == 1 {
-                ended[count] = child;
-                count += 1;
-                break;
-            }
-            // The child of `level - 1` ends with this leaf when the leaf is the
-            // last of its span.
-            if (number + 1).is_multiple_of(span(level - 1)) {
-                ended[count] = child;
-                count += 1;
-            }
-            node = child;
-        }
-        for &node in &ended[..count] {
-            // SAFETY: every value under it is taken and every send into it
-            // returned; no send descends into its span from now on. Retired
-            // once: a span ends once.
-            unsafe { retire_reclaimable(node) };
-        }
+        // SAFETY: `take_past_erased` returns `true` only after `read_cell` initialized `out`.
+        found.then(|| unsafe { out.assume_init() })
     }
 
     /// How many values are queued, as a snapshot: a push in progress counts,
@@ -661,6 +740,37 @@ impl<T> Radix<T> {
             .unwrap_or(usize::MAX)
             .saturating_add(usize::from(self.head.stash.is_held()))
     }
+}
+
+/// Leaf-teardown callback for [`free_tree_erased`].
+type DropLeafFn = unsafe fn(*mut Header, u64, (u64, u64), u64);
+
+/// Drops live values remaining in leaf `child` (whose span starts at leaf
+/// `child_base`) and frees the leaf.
+///
+/// # Safety
+///
+/// Nothing else reaches the leaf and every position `head..tail` (not in
+/// `ahead`) holds an initialized `T`.
+unsafe fn drop_leaf_values<T>(
+    child: *mut Header,
+    child_base: u64,
+    (head, ahead): (u64, u64),
+    tail: u64,
+) {
+    // SAFETY: a leaf of `T`s nothing else reaches.
+    let leaf = unsafe { &mut *child.cast::<Leaf<T>>() };
+    let start = child_base * CELLS;
+    for pos in head.max(start)..tail.min(start + CELLS) {
+        let cell = &mut leaf.cells[(pos - start) as usize];
+        let taken_ahead = pos - head < WINDOW && ahead & (1 << (pos - head)) != 0;
+        if *cell.ready.get_mut() && !taken_ahead {
+            // SAFETY: written and not taken: dropped once, here.
+            unsafe { cell.value.get_mut().assume_init_drop() };
+        }
+    }
+    // SAFETY: no value is left in it and nothing reaches it.
+    unsafe { free_leaf::<T>(child) };
 }
 
 impl<T> Drop for Radix<T> {
@@ -679,26 +789,33 @@ impl<T> Drop for Radix<T> {
         // SAFETY: as above, nothing else reaches the tree.
         let root = unsafe { self.root.load_unprotected(Ordering::Relaxed, &guard) }.as_raw();
         drop(guard);
+        let drop_leaf: Option<DropLeafFn> = if core::mem::needs_drop::<T>() {
+            Some(drop_leaf_values::<T>)
+        } else {
+            None
+        };
         // SAFETY: the root and the nodes below it whose span reaches the
         // receiver's leaf are this queue's, retired by nobody.
-        unsafe { free_tree::<T>(root, 0, from, (head, ahead), tail) };
+        unsafe { free_tree_erased(root, 0, from, (head, ahead), tail, drop_leaf) };
     }
 }
 
 /// Frees `node`, whose span starts at leaf `base`, and the nodes below it
-/// that reach leaf `from` (the earlier ones were retired), dropping the values
-/// of positions `head..tail` it holds but those marked taken in `ahead`.
+/// that reach leaf `from` (the earlier ones were retired), invoking
+/// `drop_leaf` on each leaf (or freeing it directly when `T` needs no drop).
 ///
 /// # Safety
 ///
 /// Nothing else reaches the tree, and every position `head..tail` holds its
 /// value.
-unsafe fn free_tree<T>(
+#[inline(never)]
+unsafe fn free_tree_erased(
     node: *mut Header,
     base: u64,
     from: u64,
     (head, ahead): (u64, u64),
     tail: u64,
+    drop_leaf: Option<DropLeafFn>,
 ) {
     // SAFETY: the caller's contract; an inner node.
     let inner = unsafe { &*node.cast::<Inner>() };
@@ -716,22 +833,16 @@ unsafe fn free_tree<T>(
             continue;
         }
         if level == 1 {
-            // SAFETY: a leaf of `T`s nothing else reaches.
-            let leaf = unsafe { &mut *child.cast::<Leaf<T>>() };
-            let start = child_base * CELLS;
-            for pos in head.max(start)..tail.min(start + CELLS) {
-                let cell = &mut leaf.cells[(pos - start) as usize];
-                let taken_ahead = pos - head < WINDOW && ahead & (1 << (pos - head)) != 0;
-                if *cell.ready.get_mut() && !taken_ahead {
-                    // SAFETY: written and not taken: dropped once, here.
-                    unsafe { cell.value.get_mut().assume_init_drop() };
-                }
+            if let Some(drop_leaf) = drop_leaf {
+                // SAFETY: a leaf of `T`s nothing else reaches.
+                unsafe { drop_leaf(child, child_base, (head, ahead), tail) };
+            } else {
+                // SAFETY: `!needs_drop::<T>()`, so freeing the leaf drops nothing.
+                unsafe { ((*child).free)(child) };
             }
-            // SAFETY: no value is left in it and nothing reaches it.
-            unsafe { free_leaf::<T>(child) };
         } else {
             // SAFETY: the caller's contract, passed on.
-            unsafe { free_tree::<T>(child, child_base, from, (head, ahead), tail) };
+            unsafe { free_tree_erased(child, child_base, from, (head, ahead), tail, drop_leaf) };
         }
     }
     drop(guard);

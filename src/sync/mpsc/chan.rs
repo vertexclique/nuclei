@@ -321,6 +321,19 @@ impl<T, L: Limit> Chan<T, L> {
             return Pop::Empty;
         }
         // SAFETY: the caller's contract.
+        unsafe { self.pop_closed() }
+    }
+
+    /// Final check once every sender is gone: cold and out of line so `poll_recv`
+    /// does not duplicate `try_pop` four times per channel type.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the channel's one receiver (see the module).
+    #[cold]
+    #[inline(never)]
+    unsafe fn pop_closed(&self) -> Pop<T> {
+        // SAFETY: the caller's contract.
         match unsafe { self.queue.try_pop() } {
             Popped::Value(value) => Pop::Value(value),
             Popped::Stashed(value) => Pop::Stashed(value),
@@ -521,6 +534,7 @@ impl<T, L: Limit> Chan<T, L> {
     /// # Safety
     ///
     /// As for [`pop`](Self::pop).
+    #[inline(never)]
     unsafe fn drain(&self) {
         // SAFETY: the caller's contract.
         loop {

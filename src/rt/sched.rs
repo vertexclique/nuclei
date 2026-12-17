@@ -93,17 +93,25 @@ impl<const BOUND: bool> Drop for Sched<BOUND> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: each field is dropped once, here, and never used again.
+        // An unbound schedule (`!BOUND`) never holds a home.
         unsafe {
             ManuallyDrop::drop(&mut self.shard);
-            ManuallyDrop::drop(&mut self.home);
+            if BOUND {
+                ManuallyDrop::drop(&mut self.home);
+            }
             ManuallyDrop::drop(&mut self.hooks);
         }
     }
 }
 
+crate::rt::task::concrete_raw_sched_ops!(UNBOUND_OPS, Sched<false>);
+crate::rt::task::concrete_raw_sched_ops!(BOUND_OPS, Sched<true>);
+
 // SAFETY: the remote path holds a waker of the task across the push, so
 // `self` (in the task's memory) stays alive until it is done with it.
 unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
+    const RAW_OPS: crate::rt::task::RawSchedOps = if BOUND { BOUND_OPS } else { UNBOUND_OPS };
+
     #[inline(always)]
     fn schedule(&self, runnable: Runnable, info: ScheduleInfo) {
         let left = match &*self.home {
@@ -219,9 +227,17 @@ pub(crate) fn queue_here(
     runnable: Runnable,
     info: ScheduleInfo,
 ) -> Option<Runnable> {
-    // The address alone, which both ways compare: no reference to the schedule's field is
-    // kept for the way out of line.
-    let shard = Arc::as_ptr(shard) as usize;
+    queue_here_addr(Arc::as_ptr(shard) as usize, runnable, info)
+}
+
+/// [`queue_here`] when the caller already holds the `Shared` address (kept live
+/// by `runnable`'s schedule).
+#[inline(always)]
+pub(crate) fn queue_here_addr(
+    shard: usize,
+    runnable: Runnable,
+    info: ScheduleInfo,
+) -> Option<Runnable> {
     match context::unbracketed(context::local()) {
         Ok(current) => queue_on(current, shard, runnable, info),
         Err(Bracketed) => queue_here_bracketed(shard, runnable, info),
