@@ -193,9 +193,13 @@ impl Shard {
     /// worker's run catches it (`take_fire_panic`) and goes on.
     #[inline]
     pub(super) fn fire_timers(&self) {
-        // One test of both counts: with one after each borrow, the run loop's every turn may be
-        // left writing the borrows' counts.
-        let armed = || self.wheel.borrow().armed() | self.precise.borrow().armed();
+        // One test of both counts, each borrow over before the next: with a test after each, or
+        // both held at once, the run loop's every turn may be left writing the borrows' counts.
+        let armed = || {
+            let wheel = self.wheel.borrow().armed();
+            let precise = self.precise.borrow().armed();
+            wheel | precise
+        };
         if self.shared.timer_ops.is_empty() && armed() == 0 {
             return;
         }
