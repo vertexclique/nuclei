@@ -9,8 +9,8 @@
 (* its first attempt and the grant of its own queueing;                    *)
 (* src/rt/task/raw.rs: `RawTask::run`, which gives each poll its budget    *)
 (* and puts the one before back after it; src/rt/shard/run.rs:             *)
-(* `Shard::run_loop`, whose `block_on` future gets a budget of its own per *)
-(* poll; src/rt/task/join.rs: `Task::poll`, a handle awaited).             *)
+(* `Shard::poll_woken`, where a `block_on` future gets a budget of its own *)
+(* per poll; src/rt/task/join.rs: `Task::poll`, a handle awaited).         *)
 (*                                                                         *)
 (* In plain words: one shard runs its tasks one poll at a time, from a     *)
 (* line. Each poll starts with a budget of `Budget` operations. A hot task *)
@@ -154,7 +154,7 @@ S_poll:
         goto S_acq;
     end if;
 S_nest:
-    \* A `block_on` inside the hot task's poll (`Shard::run_loop`): its future's poll gets a fresh
+    \* A `block_on` inside the hot task's poll (`Shard::poll_woken`): its future's poll gets a fresh
     \* budget (`coop::enter`), receives a value with it, and is Ready; the task's budget is put
     \* back after it (`coop::leave`), whatever the nested poll spent.
     \* MUTATION nest_no_restore: the task's poll goes on with what the nested poll left.

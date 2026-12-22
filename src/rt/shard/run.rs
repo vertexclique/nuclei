@@ -96,6 +96,47 @@ impl<'a> ErasedPoll<'a> {
     }
 }
 
+/// The future of a `block_on` call as the shard polls it: by a direct call for the poll its
+/// caller makes itself, which a future ready at once ends on with nothing between the two, and
+/// through a pointer for the loop, which a program then has once whatever its futures are.
+pub(crate) trait Root {
+    /// Polls the future once: whether it is ready, its output kept for the caller.
+    fn poll_direct(&mut self, cx: &mut Context<'_>) -> bool;
+
+    /// The same poll, through a pointer.
+    fn erase(&mut self) -> ErasedPoll<'_>;
+}
+
+impl<F: Future> Root for Pin<&mut PollSlot<F>> {
+    #[inline(always)]
+    fn poll_direct(&mut self, cx: &mut Context<'_>) -> bool {
+        self.as_mut().poll(cx)
+    }
+
+    #[inline(always)]
+    fn erase(&mut self) -> ErasedPoll<'_> {
+        self.as_mut().erased()
+    }
+}
+
+/// A future already behind a pointer (a watched call's, one moved to the thread's own shard):
+/// its direct poll is that call.
+impl Root for ErasedPoll<'_> {
+    #[inline(always)]
+    fn poll_direct(&mut self, cx: &mut Context<'_>) -> bool {
+        self.poll(cx)
+    }
+
+    #[inline(always)]
+    fn erase(&mut self) -> ErasedPoll<'_> {
+        ErasedPoll {
+            data: self.data,
+            poll: self.poll,
+            _borrow: core::marker::PhantomData,
+        }
+    }
+}
+
 /// Pinned stack storage pairing a `Future` with the slot of its output, so
 /// [`Shard::block_on`] and `runtime::block_on` cross into non-generic code
 /// with no allocation and no vtable. An output nobody took (the call unwound
@@ -114,21 +155,29 @@ impl<F: Future> PollSlot<F> {
         }
     }
 
+    /// Polls the future once: whether it is ready, its output then in the slot.
+    #[inline(always)]
+    pub(crate) fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        // SAFETY: `future` is structurally pinned: it is never moved out of
+        // the slot, and `output` is no part of it.
+        let slot = unsafe { self.get_unchecked_mut() };
+        // SAFETY: as above.
+        let future = unsafe { Pin::new_unchecked(&mut slot.future) };
+        match future.poll(cx) {
+            Poll::Ready(value) => {
+                slot.output = Some(value);
+                true
+            }
+            Poll::Pending => false,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn erased(self: Pin<&mut Self>) -> ErasedPoll<'_> {
         unsafe fn poll_slot<F: Future>(data: *mut (), cx: &mut Context<'_>) -> bool {
             // SAFETY: `data` points to the pinned `PollSlot<F>` borrowed for
-            // the lifetime of `ErasedPoll`; `future` is structurally pinned.
-            let slot = unsafe { &mut *data.cast::<PollSlot<F>>() };
-            // SAFETY: `PollSlot` stays pinned and `future` is never moved out.
-            let future = unsafe { Pin::new_unchecked(&mut slot.future) };
-            match future.poll(cx) {
-                Poll::Ready(value) => {
-                    slot.output = Some(value);
-                    true
-                }
-                Poll::Pending => false,
-            }
+            // the lifetime of `ErasedPoll`.
+            unsafe { Pin::new_unchecked(&mut *data.cast::<PollSlot<F>>()) }.poll(cx)
         }
         // SAFETY: we never move `future` out of `self`; `PollSlot` stays
         // pinned for the borrow's lifetime.
@@ -137,19 +186,20 @@ impl<F: Future> PollSlot<F> {
         unsafe { ErasedPoll::from_raw(core::ptr::from_mut(ptr).cast(), poll_slot::<F>) }
     }
 
-    /// Takes the completed output, written when [`ErasedPoll::poll`] returned
+    /// Takes the completed output, written when a poll of the slot answered
     /// `true`.
     ///
     /// # Safety
     ///
-    /// The [`ErasedPoll`] created from `self` must have returned `true`, and
-    /// the output not been taken since.
+    /// A poll of `self` ([`poll`](Self::poll), or the [`ErasedPoll`] made
+    /// from it) must have answered `true`, and the output not been taken
+    /// since.
     #[inline(always)]
     pub(crate) unsafe fn take_output(self: Pin<&mut Self>) -> F::Output {
-        // SAFETY: `future` is untouched and dropped in place when `PollSlot`
-        // drops; `output` is taken out once.
+        // SAFETY: `future` is untouched and dropped in place with the slot;
+        // `output` is no part of it.
         let slot = unsafe { self.get_unchecked_mut() };
-        // SAFETY: the caller's contract: the poll that returned `true` wrote it.
+        // SAFETY: the caller's contract: the poll that answered `true` wrote it.
         unsafe { slot.output.take().unwrap_unchecked() }
     }
 }
@@ -181,7 +231,7 @@ impl Shard {
         let unwinding = super::timers::ClearOnUnwind;
         context::deeper(self.limits.max_nesting, || {
             let signal = self.signal();
-            match self.run_loop(poll, &signal) {
+            match self.poll_then_loop(poll, &signal) {
                 Ok(()) => {
                     // The poll that finished the future may have found the shard taken: it is
                     // another thread's then, and its cell keeps no waker of this call.
@@ -212,7 +262,7 @@ impl Shard {
         let ended = loop {
             let mut poll = stopped.as_mut().erased();
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.run_loop(&mut poll, &signal)
+                self.poll_then_loop(&mut poll, &signal)
             }));
             match ran {
                 Ok(ended) => break ended,
@@ -255,9 +305,11 @@ impl Shard {
 
     /// [`block_on`](Self::block_on) for a future already pinned and woken
     /// through `signal`, on this shard, a thread's own, entered for the
-    /// outermost `block_on` of the thread; then leaves (see `going`).
+    /// outermost `block_on` of the thread; then leaves (see `going`). The
+    /// first poll is made here, by a direct call: a future ready at once ends
+    /// on it, and only one that waits goes on to the loop, behind a pointer.
     #[inline(always)]
-    pub(crate) fn run_then_leave_erased(&self, poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) {
+    pub(crate) fn run_then_leave<R: Root>(&self, root: &mut R, signal: &Arc<Signal>) {
         struct Leaving<'a>(&'a Shard);
         impl Drop for Leaving<'_> {
             fn drop(&mut self) {
@@ -266,132 +318,206 @@ impl Shard {
         }
         let _leaving = Leaving(self);
         let unwinding = super::timers::ClearOnUnwind;
-        loop {
-            // A thread's own shard is never taken: nobody watches it.
-            if self.run_loop(poll, signal).is_ok() {
-                core::mem::forget(unwinding);
-                return;
-            }
+        let waker = Signal::waker(signal);
+        let mut cx = Context::from_waker(&waker);
+        let mut owed = 0usize;
+        let first = self.poll_woken(signal, &mut owed, || root.poll_direct(&mut cx));
+        if !matches!(first, Some(Ok(()))) {
+            self.run_on(&mut root.erase(), signal, &mut cx, owed, first.is_some());
+        }
+        core::mem::forget(unwinding);
+    }
+
+    /// The rest of [`run_then_leave`](Self::run_then_leave) past a first poll
+    /// that left the future pending, with `owed` tasks to run before its
+    /// next, or that found the shard `taken`: the loop until the future is
+    /// ready.
+    #[inline(never)]
+    fn run_on(
+        &self,
+        poll: &mut ErasedPoll<'_>,
+        signal: &Arc<Signal>,
+        cx: &mut Context<'_>,
+        owed: usize,
+        taken: bool,
+    ) {
+        let mut ended = if taken {
+            Err(Detached)
+        } else {
+            self.run_loop(poll, signal, cx, owed)
+        };
+        // A thread's own shard is never taken: nobody watches it.
+        while ended.is_err() {
+            ended = self.poll_then_loop(poll, signal);
         }
     }
 
-    /// The loop: polls `poll` when it is woken and, between its polls, runs
-    /// the shard's tasks, timers and poller, until `poll` is ready or the
-    /// shard is taken from this thread. A poll may do both: it answers `Ok(())`,
-    /// and a caller whose shard may be watched (`block_on`, `run_worker`) looks
-    /// at the take before it touches the shard ([`context::detached_from`]);
-    /// `run_then_leave_erased`'s, a thread's own, is never taken.
-    fn run_loop(&self, poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) -> Result<(), Detached> {
+    /// [`run_loop`](Self::run_loop) from its start: a turn's first step, the
+    /// poll, then the loop.
+    fn poll_then_loop(
+        &self,
+        poll: &mut ErasedPoll<'_>,
+        signal: &Arc<Signal>,
+    ) -> Result<(), Detached> {
         let waker = Signal::waker(signal);
         let mut cx = Context::from_waker(&waker);
-        // Turns in which the future woke itself and no task ran, and parks that backed out with
-        // the spin cold.
-        let mut self_woken = 0u32;
+        let mut owed = 0usize;
+        match self.poll_woken(signal, &mut owed, || poll.poll(&mut cx)) {
+            Some(ended) => ended,
+            None => self.run_loop(poll, signal, &mut cx, owed),
+        }
+    }
+
+    /// A turn's first step: polls the call's future if it is woken and no
+    /// task is owed a run before it. Answers how the loop ended (`Ok`: the
+    /// future is ready; `Err`: the shard was taken during the poll), or
+    /// `None` to go on with the rest of the turn, `owed` then the tasks a
+    /// future that woke itself lets run first. One function for the poll
+    /// [`run_then_leave`](Self::run_then_leave) makes by a direct call and
+    /// the ones the loop makes through a pointer, so the two cannot differ.
+    #[inline(always)]
+    fn poll_woken(
+        &self,
+        signal: &Signal,
+        owed: &mut usize,
+        poll: impl FnOnce() -> bool,
+    ) -> Option<Result<(), Detached>> {
+        if *owed == 0
+            && signal.woken.load(Ordering::Relaxed)
+            && signal.woken.swap(false, Ordering::SeqCst)
+        {
+            let (ready, polled) = context::poll(&self.shared, || {
+                let budget = crate::coop::enter();
+                let ready = poll();
+                crate::coop::leave(budget);
+                ready
+            });
+            if ready {
+                return Some(Ok(()));
+            }
+            if polled == Polled::Detached {
+                return Some(Err(Detached));
+            }
+            if signal.woken.load(Ordering::Relaxed) {
+                *owed = self.queued();
+            }
+        }
+        None
+    }
+
+    /// The loop: polls `poll` when it is woken ([`poll_woken`](Self::poll_woken))
+    /// and, between its polls, runs the shard's tasks, timers and poller,
+    /// until `poll` is ready or the shard is taken from this thread. A poll
+    /// may do both: it answers `Ok(())`, and a caller whose shard may be
+    /// watched (`block_on`, `run_worker`) looks at the take before it touches
+    /// the shard ([`context::detached_from`]); `run_then_leave`'s, a thread's
+    /// own, is never taken.
+    ///
+    /// A turn is the poll, then its rest. The loop is entered past a turn's
+    /// poll, which its caller made, `owed` as that poll left it, so it runs
+    /// the rest of that turn and then turn after turn: the same sequence,
+    /// started one step in.
+    fn run_loop(
+        &self,
+        poll: &mut ErasedPoll<'_>,
+        signal: &Arc<Signal>,
+        cx: &mut Context<'_>,
         // Tasks to run before the future's next poll: a future that woke
         // itself (a yield) lets the tasks queued at that moment run first,
         // one pass of the queue.
-        let mut owed = 0usize;
+        mut owed: usize,
+    ) -> Result<(), Detached> {
+        // Turns in which the future woke itself and no task ran, and parks that backed out with
+        // the spin cold.
+        let mut self_woken = 0u32;
         loop {
-            if owed == 0
-                && signal.woken.load(Ordering::Relaxed)
-                && signal.woken.swap(false, Ordering::SeqCst)
-            {
-                let (ready, polled) = context::poll(&self.shared, || {
-                    let budget = crate::coop::enter();
-                    let ready = poll.poll(&mut cx);
-                    crate::coop::leave(budget);
-                    ready
-                });
-                if ready {
-                    return Ok(());
+            // The rest of the turn: left early where the loop went back to its poll.
+            'rest: {
+                if let Some(runnable) = self.next() {
+                    owed = owed.saturating_sub(1);
+                    if self.run(runnable) == Polled::Detached {
+                        return Err(Detached);
+                    }
+                    // One decrement a run; the runs that weigh a look are the
+                    // count's stops.
+                    let left = self.drive_left.get() - 1;
+                    if left == 0 {
+                        self.drive_count_stop();
+                    } else {
+                        self.drive_left.set(left);
+                    }
+                    break 'rest;
                 }
-                if polled == Polled::Detached {
-                    return Err(Detached);
+                // The queue ran dry: nothing is owed any more.
+                owed = 0;
+                // Nothing to run: due timers may have made work, and work other
+                // threads posted (which the spin and the park count as work) is
+                // applied here, so it never keeps the loop from sleeping.
+                if !self.shared.io_ops.is_empty() {
+                    self.apply_io_ops();
                 }
-                if signal.woken.load(Ordering::Relaxed) {
-                    owed = self.queued();
+                self.fire_timers();
+                if self.has_local_work() || signal.woken.load(Ordering::SeqCst) {
+                    // The future woke itself again, or a task is ready: the
+                    // driver gets a look every `DRIVER_INTERVAL` such turns too,
+                    // or IO the future waits on (on a ring, an operation not even
+                    // submitted yet) would never complete.
+                    self.count_unlooked(&mut self_woken);
+                    break 'rest;
                 }
-            }
-            if let Some(runnable) = self.next() {
-                owed = owed.saturating_sub(1);
-                if self.run(runnable) == Polled::Detached {
-                    return Err(Detached);
+                let shared = &self.shared;
+                // The spin looks at the poller too: IO that comes within it
+                // costs neither a park nor the kernel's wake of this thread. The
+                // queues of posted work, which a moment ago held nothing (they
+                // were applied above), are looked at last, past ready IO; the
+                // inbox and the homes, which the run queue's last pop just found
+                // empty, and the future's wake, looked at just above, from the
+                // second look on. So the first look asks the poller before
+                // anything else, and a spin that finds work has looked: its hit
+                // starts the count of runs over (proofs/tla/loop/RunLoop.tla,
+                // `L_spin_woken`).
+                let mut first = true;
+                let spun = self.spin.run(
+                    || self.work_may_come_soon(),
+                    || {
+                        (!core::mem::take(&mut first)
+                            && (self.has_remote_tasks() || signal.woken.load(Ordering::Relaxed)))
+                            || self.io_ready_now()
+                            || self.has_posted_ops()
+                    },
+                );
+                if spun == Spun::Hit {
+                    self.count_again(self.since_drive());
+                    break 'rest;
                 }
-                // One decrement a run; the runs that weigh a look are the
-                // count's stops.
-                let left = self.drive_left.get() - 1;
-                if left == 0 {
-                    self.drive_count_stop();
+                #[cfg(test)]
+                before_park_hook();
+                self.before_park();
+                // A park a blocking job's end cuts short says nothing of other work coming soon.
+                let pool_out = self.blocking_out();
+                if self.begin_park(|| self.has_remote_work() || signal.woken.load(Ordering::SeqCst))
+                {
+                    self.count_again(self.since_drive());
+                    let slept = system_nanos();
+                    self.park_began(slept);
+                    self.tuning.hooks.parked();
+                    self.drive_or_report(None);
+                    shared.park.end_park();
+                    self.parked_ended();
+                    self.tuning.hooks.unparked();
+                    self.slept_for(system_nanos().saturating_sub(slept), !pool_out);
+                    self.park_ended();
+                } else if spun == Spun::Missed {
+                    // Every look of the spin asked the poller.
+                    self.count_again(self.since_drive());
                 } else {
-                    self.drive_left.set(left);
+                    self.count_unlooked(&mut self_woken);
                 }
-                continue;
+                self.after_park();
             }
-            // The queue ran dry: nothing is owed any more.
-            owed = 0;
-            // Nothing to run: due timers may have made work, and work other
-            // threads posted (which the spin and the park count as work) is
-            // applied here, so it never keeps the loop from sleeping.
-            if !self.shared.io_ops.is_empty() {
-                self.apply_io_ops();
+            if let Some(ended) = self.poll_woken(signal, &mut owed, || poll.poll(cx)) {
+                return ended;
             }
-            self.fire_timers();
-            if self.has_local_work() || signal.woken.load(Ordering::SeqCst) {
-                // The future woke itself again, or a task is ready: the
-                // driver gets a look every `DRIVER_INTERVAL` such turns too,
-                // or IO the future waits on (on a ring, an operation not even
-                // submitted yet) would never complete.
-                self.count_unlooked(&mut self_woken);
-                continue;
-            }
-            let shared = &self.shared;
-            // The spin looks at the poller too: IO that comes within it
-            // costs neither a park nor the kernel's wake of this thread. The
-            // queues of posted work, which a moment ago held nothing (they
-            // were applied above), are looked at last, past ready IO; the
-            // inbox and the homes, which the run queue's last pop just found
-            // empty, and the future's wake, looked at just above, from the
-            // second look on. So the first look asks the poller before
-            // anything else, and a spin that finds work has looked: its hit
-            // starts the count of runs over (proofs/tla/loop/RunLoop.tla,
-            // `L_spin_woken`).
-            let mut first = true;
-            let spun = self.spin.run(
-                || self.work_may_come_soon(),
-                || {
-                    (!core::mem::take(&mut first)
-                        && (self.has_remote_tasks() || signal.woken.load(Ordering::Relaxed)))
-                        || self.io_ready_now()
-                        || self.has_posted_ops()
-                },
-            );
-            if spun == Spun::Hit {
-                self.count_again(self.since_drive());
-                continue;
-            }
-            #[cfg(test)]
-            before_park_hook();
-            self.before_park();
-            // A park a blocking job's end cuts short says nothing of other work coming soon.
-            let pool_out = self.blocking_out();
-            if self.begin_park(|| self.has_remote_work() || signal.woken.load(Ordering::SeqCst)) {
-                self.count_again(self.since_drive());
-                let slept = system_nanos();
-                self.park_began(slept);
-                self.tuning.hooks.parked();
-                self.drive_or_report(None);
-                shared.park.end_park();
-                self.parked_ended();
-                self.tuning.hooks.unparked();
-                self.slept_for(system_nanos().saturating_sub(slept), !pool_out);
-                self.park_ended();
-            } else if spun == Spun::Missed {
-                // Every look of the spin asked the poller.
-                self.count_again(self.since_drive());
-            } else {
-                self.count_unlooked(&mut self_woken);
-            }
-            self.after_park();
         }
     }
 
@@ -596,5 +722,5 @@ fn finish_on_own(poll: &mut ErasedPoll<'_>, signal: &Arc<Signal>) {
         .map(|inner| crate::rt::paused::Guest::enter(inner, &own.shared));
     #[cfg(port)]
     own.take_port_back();
-    own.run_then_leave_erased(poll, signal);
+    own.run_then_leave(poll, signal);
 }

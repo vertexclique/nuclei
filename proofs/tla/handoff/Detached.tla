@@ -123,7 +123,7 @@ D_call:                                                                      \* 
         ownMade := TRUE;                                                     \* made now
         if Mutation # "home_not_moved" then target := "own"; end if;         \* and the home aimed at it first
     end if;                                                                  \* the own shard's loop
-O_poll:                                                                      \* `run_loop`'s poll of the future
+O_poll:                                                                      \* the loop's poll of the future (`poll_woken`)
     \* `coop::enter`: a fresh budget for the poll, the thread's put back after it.
     PollWait(Budget, FALSE, woken);                                          \* the poll
 O_ready:                                                                     \* its outcome
