@@ -1005,6 +1005,41 @@ mod tests {
         assert_eq!(pop(&queue), None);
     }
 
+    /// [`values_past_a_stall_come_out_across_leaves`] for values `make` builds.
+    fn past_a_stall_with<T: PartialEq + core::fmt::Debug>(make: impl Fn(u64) -> T) {
+        let queue = Radix::new();
+        for i in 0..CELLS - 2 {
+            queue.push(make(i));
+            assert_eq!(pop(&queue), Some(make(i)));
+        }
+        let stalled = stall(&queue);
+        for i in 0..40 {
+            queue.push(make(1000 + i));
+        }
+        for i in 0..40 {
+            assert_eq!(pop(&queue), Some(make(1000 + i)));
+        }
+        assert_eq!(pop(&queue), None);
+        finish(&queue, stalled, make(7));
+        assert_eq!(pop(&queue), Some(make(7)));
+        assert_eq!(pop(&queue), None);
+    }
+
+    /// The look past a stalled send finds a cell by its offset and the cells' stride, not by
+    /// its type: values of no size, of one byte, wider than a cache line or aligned to one
+    /// come out whole all the same.
+    #[test]
+    fn values_past_a_stall_come_out_whole_whatever_their_layout() {
+        #[derive(Debug, PartialEq)]
+        #[repr(align(64))]
+        struct Aligned(u64);
+        past_a_stall_with(|_| ());
+        past_a_stall_with(|i| i.to_le_bytes()[0]);
+        past_a_stall_with(Aligned);
+        past_a_stall_with(|i| [i; 33]);
+        past_a_stall_with(|i| (i.to_le_bytes()[0], Aligned(i), [i; 3]));
+    }
+
     /// Two stalled positions in a row: the value behind them waits until one
     /// of them is written (the receiver looks past its head only once the next
     /// position is written), then everything comes out, each once.
