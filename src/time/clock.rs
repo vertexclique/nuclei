@@ -159,19 +159,23 @@ fn reading_of(at: Instant) -> Option<u64> {
 /// together. std has named the two fields `tv_sec` and `tv_nsec`, and
 /// `secs` and `nanos` since its 2026-12-12 nightly; either is read.
 fn shown_reading(shown: &str) -> Option<u64> {
-    let field = |names: &[&str]| -> Option<u64> {
-        names.iter().find_map(|name| {
-            let from = shown.find(name)? + name.len();
-            let digits = shown[from..].trim_start_matches(' ');
-            let end = digits
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(digits.len());
-            digits[..end].parse().ok()
-        })
-    };
-    field(&["tv_sec:", "secs:"])?
-        .checked_mul(1_000_000_000)?
-        .checked_add(field(&["tv_nsec:", "nanos:"])?)
+    let (mut secs, mut nanos) = (None, None);
+    let mut parts = shown.split(':');
+    let mut name = parts.next()?;
+    for part in parts {
+        let digits = part.trim_start_matches(' ');
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        let value = digits[..end].parse::<u64>().ok();
+        if name.ends_with("tv_sec") || name.ends_with("secs") {
+            secs = value;
+        } else if name.ends_with("tv_nsec") || name.ends_with("nanos") {
+            nanos = value;
+        }
+        name = part;
+    }
+    secs?.checked_mul(1_000_000_000)?.checked_add(nanos?)
 }
 
 /// A runtime's clock.

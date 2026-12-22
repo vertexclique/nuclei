@@ -49,6 +49,11 @@ fn an_instant_is_read_from_either_debug_form() {
         shown_reading("Instant { secs: 258523, nanos: 622851887 }"),
         Some(258_523_622_851_887)
     );
+    assert_eq!(
+        shown_reading("Instant(Timespec { tv_sec: 7, tv_nsec: 5 })"),
+        Some(7_000_000_005)
+    );
     assert_eq!(shown_reading("Instant { t: 12 }"), None);
+    assert_eq!(shown_reading("Instant { nanos: 1 }"), None);
     assert_eq!(shown_reading("Instant { secs: 1 }"), None);
 }
