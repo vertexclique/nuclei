@@ -181,10 +181,7 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
     #[inline]
     fn before_poll(&self, id: super::task::Id) {
         if let Some(hooks) = &*self.hooks {
-            if let Some(visiting) = &hooks.visiting {
-                visiting.enter();
-            }
-            super::tuning::call(hooks.before_poll.as_ref(), id);
+            before_poll_hooked(hooks, id);
         }
     }
 
@@ -196,13 +193,7 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
     #[inline]
     fn after_poll(&self, id: super::task::Id) -> Option<Panic> {
         match &*self.hooks {
-            Some(hooks) => {
-                let panic = super::tuning::call_task_caught(hooks.after_poll.as_ref(), id);
-                if let Some(visiting) = &hooks.visiting {
-                    visiting.leave();
-                }
-                panic
-            }
+            Some(hooks) => after_poll_hooked(hooks, id),
             None => None,
         }
     }
@@ -235,6 +226,26 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
             );
         }
     }
+}
+
+/// The hooks before a poll, out of line: a run inlines the check alone, once per task type, and
+/// keeps the registers for its future. Not cold: a runtime that has hooks runs them every poll.
+#[inline(never)]
+fn before_poll_hooked(hooks: &super::tuning::TaskHooks, id: super::task::Id) {
+    if let Some(visiting) = &hooks.visiting {
+        visiting.enter();
+    }
+    super::tuning::call(hooks.before_poll.as_ref(), id);
+}
+
+/// The hooks after a poll, out of line as [`before_poll_hooked`].
+#[inline(never)]
+fn after_poll_hooked(hooks: &super::tuning::TaskHooks, id: super::task::Id) -> Option<Panic> {
+    let panic = super::tuning::call_task_caught(hooks.after_poll.as_ref(), id);
+    if let Some(visiting) = &hooks.visiting {
+        visiting.leave();
+    }
+    panic
 }
 
 /// Queues `runnable`, of a task of `shard` that is not bound to a thread, on
