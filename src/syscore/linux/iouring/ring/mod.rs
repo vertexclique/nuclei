@@ -456,6 +456,7 @@ impl Ring {
     /// Submits the queued entries and looks at the completions without waiting, entering the
     /// kernel only when something is queued, `must_enter` says so, or [`Ring::look_needs_enter`]
     /// does. Returns whether it entered.
+    #[inline(always)]
     pub(crate) fn submit_or_look(&mut self, must_enter: bool) -> io::Result<bool> {
         self.sq.publish();
         if self.sq.ready() == 0 && !must_enter && !self.look_needs_enter() {
@@ -476,6 +477,7 @@ impl Ring {
     /// Returns how many entries the kernel took (0 when none were queued). `EINTR` surfaces as
     /// `ErrorKind::Interrupted`. If the kernel dropped completions the call fails with a message
     /// saying so.
+    #[inline(always)]
     pub(crate) fn submit_and_wait(
         &mut self,
         min_complete: u32,
@@ -484,6 +486,9 @@ impl Ring {
         self.enter(min_complete, timeout, true)
     }
 
+    /// Each caller passes constants most of the work here folds away with. Inlined into the
+    /// poller's wait, whichever codegen unit holds it.
+    #[inline(always)]
     fn enter(
         &mut self,
         min_complete: u32,
