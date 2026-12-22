@@ -104,6 +104,7 @@ impl FairSemaphore {
     }
 
     /// Whether [`close`](Self::close) was called.
+    #[inline]
     pub(super) fn is_closed(&self) -> bool {
         closed_in(self.queue.state.load(Ordering::Acquire))
     }

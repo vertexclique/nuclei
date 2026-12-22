@@ -108,6 +108,7 @@ impl Semaphore {
     ///
     /// Completes with an [`AcquireError`] once the semaphore is
     /// [closed](Self::close).
+    #[inline]
     pub fn acquire(&self) -> Acquire<'_> {
         self.acquire_many(1)
     }
@@ -122,6 +123,7 @@ impl Semaphore {
     /// When `n` exceeds [`MAX_PERMITS`](Self::MAX_PERMITS), which only a
     /// target with a word narrower than 64 bits allows and which no
     /// semaphore can ever satisfy.
+    #[inline]
     #[track_caller]
     pub fn acquire_many(&self, n: u32) -> Acquire<'_> {
         Acquire {
@@ -175,6 +177,7 @@ impl Semaphore {
     }
 
     /// Takes `permits` back and serves the line.
+    #[inline]
     pub(crate) fn release(&self, permits: usize) {
         self.permits
             .set(self.permits.get().saturating_add(permits as isize));
@@ -240,6 +243,7 @@ impl Drop for ServeRest<'_> {
     clippy::panic,
     reason = "documented under `# Panics` of the calls that take permits"
 )]
+#[inline]
 #[track_caller]
 fn checked_permits(n: u32) -> usize {
     match usize::try_from(n) {
@@ -270,6 +274,7 @@ impl<'a> SemaphorePermit<'a> {
     }
 
     /// Keeps the permits out of the semaphore for good.
+    #[inline]
     pub fn forget(mut self) {
         self.permits = 0;
     }
@@ -297,6 +302,7 @@ impl<'a> SemaphorePermit<'a> {
 }
 
 impl Drop for SemaphorePermit<'_> {
+    #[inline]
     fn drop(&mut self) {
         if self.permits > 0 {
             self.sem.release(self.permits);
@@ -379,28 +385,46 @@ impl<'a> Acquire<'a> {
     }
 }
 
-impl<'a> Future for Acquire<'a> {
-    type Output = Result<SemaphorePermit<'a>, AcquireError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
+impl<'a> Acquire<'a> {
+    /// The poll of an acquire that joined the line: `None` if its place is
+    /// gone and it asks anew.
+    #[inline(never)]
+    fn poll_in_line(&mut self, cx: &mut Context<'_>) -> Option<Poll<<Self as Future>::Output>> {
+        let this = self;
         let sem = this.sem;
         if let Some(key) = this.key {
             match sem.waiters.refresh(key, cx.waker()) {
-                State::Waiting => return Poll::Pending,
+                State::Waiting => return Some(Poll::Pending),
                 State::Granted => {
                     sem.waiters.take(key);
                     this.key = None;
-                    return Poll::Ready(Ok(SemaphorePermit::new(sem, this.n)));
+                    return Some(Poll::Ready(Ok(SemaphorePermit::new(sem, this.n))));
                 }
                 State::Closed => {
                     sem.waiters.take(key);
                     this.key = None;
-                    return Poll::Ready(Err(AcquireError::closed()));
+                    return Some(Poll::Ready(Err(AcquireError::closed())));
                 }
                 State::Free => this.key = None,
             }
         }
+        None
+    }
+}
+
+impl<'a> Future for Acquire<'a> {
+    type Output = Result<SemaphorePermit<'a>, AcquireError>;
+
+    /// The common acquire, served at once, is inline; one in line is not.
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.key.is_some()
+            && let Some(ended) = this.poll_in_line(cx)
+        {
+            return ended;
+        }
+        let sem = this.sem;
         if crate::coop::exhausted(cx.waker()) {
             return Poll::Pending;
         }
@@ -418,6 +442,7 @@ impl<'a> Future for Acquire<'a> {
 }
 
 impl Drop for Acquire<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.cancel();
     }
