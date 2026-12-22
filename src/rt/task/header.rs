@@ -116,6 +116,21 @@ impl Header {
         (waker, true, state | NOTIFYING)
     }
 
+    /// [`claim`](Self::claim) from `state`, a word just read with neither flag in it: the waker
+    /// the cell holds, or the word as it is now, nothing claimed, if it changed meanwhile.
+    #[inline(always)]
+    pub(super) fn claim_seen(&self, state: usize) -> Result<Option<Waker>, usize> {
+        debug_assert_eq!(state & (NOTIFYING | REGISTERING), 0);
+        self.state.compare_exchange_weak(
+            state,
+            state | NOTIFYING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )?;
+        // SAFETY: as in `claim`.
+        Ok(self.awaiter.with_mut(|cell| unsafe { (*cell).take() }))
+    }
+
     /// Whether the waker last stored wakes as `waker` does (`will_wake`):
     /// read while AWAITER is set, which publishes it.
     #[inline]

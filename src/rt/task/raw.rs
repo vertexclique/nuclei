@@ -49,7 +49,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::header::Header;
 use super::header::wake_caught;
 use super::state::{
-    AWAITER, CLOSED, COMPLETED, FLAGS, NOTIFYING, REFERENCE, REGISTERING, RUNNING, SCHEDULED, TASK,
+    AWAITER, CLOSED, COMPLETED, HELD, NOTIFYING, REFERENCE, REGISTERING, RUNNING, SCHEDULED, TASK,
 };
 use super::{Id, Runnable, Schedule, ScheduleInfo};
 pub(crate) use crate::rt::caught::Panic;
@@ -135,7 +135,7 @@ pub(crate) struct RawSchedOps {
     pub(crate) finish_panicked: unsafe fn(*const (), Panic) -> bool,
     pub(crate) finish_drop_panicked: unsafe fn(*const (), Panic) -> bool,
     pub(crate) ended_with_drop: unsafe fn(*const (), Option<Panic>) -> Option<Panic>,
-    pub(crate) complete_value_trivial: unsafe fn(*const ()) -> bool,
+    pub(crate) complete_value_trivial: unsafe fn(*const ()),
     pub(crate) complete_value_checked: unsafe fn(*const ()) -> Option<DetachedComplete>,
     pub(crate) commit_detached: unsafe fn(*const (), DetachedComplete) -> Option<Waker>,
 }
@@ -204,7 +204,7 @@ macro_rules! concrete_raw_sched_ops {
                 // SAFETY: delegates to `RawSched<$sched>::ended_with_drop`.
                 unsafe { crate::rt::task::RawSched::<$sched>::ended_with_drop(ptr, dropped) }
             }
-            unsafe fn complete_value_trivial(ptr: *const ()) -> bool {
+            unsafe fn complete_value_trivial(ptr: *const ()) {
                 // SAFETY: delegates to `RawSched<$sched>::complete_value_trivial`.
                 unsafe { crate::rt::task::RawSched::<$sched>::complete_value_trivial(ptr) }
             }
@@ -415,7 +415,7 @@ impl<S: Schedule> RawSched<S> {
         unsafe {
             let header = &Self::head(ptr).header;
             let new = header.state.fetch_sub(REFERENCE, Ordering::AcqRel) - REFERENCE;
-            if new & !FLAGS == 0 && new & TASK == 0 {
+            if new & HELD == 0 {
                 if new & (COMPLETED | CLOSED) == 0 {
                     // Nothing can wake the task any more and nobody awaits it:
                     // it is closed and scheduled once more, so its future is
@@ -445,7 +445,7 @@ impl<S: Schedule> RawSched<S> {
         unsafe {
             let header = &Self::head(ptr).header;
             let new = header.state.fetch_sub(REFERENCE, Ordering::AcqRel) - REFERENCE;
-            if new & !FLAGS == 0 && new & TASK == 0 {
+            if new & HELD == 0 {
                 if new & (COMPLETED | CLOSED) == 0 {
                     Self::end_unawaited(ptr);
                 } else {
@@ -472,7 +472,7 @@ impl<S: Schedule> RawSched<S> {
             header.state.fetch_add(REFERENCE + CLOSED, Ordering::AcqRel);
             Self::drop_unawaited(ptr);
             let new = header.state.fetch_sub(REFERENCE, Ordering::AcqRel) - REFERENCE;
-            if new & !FLAGS == 0 && new & TASK == 0 {
+            if new & HELD == 0 {
                 (header.vtable.destroy)(ptr);
             }
         }
@@ -799,7 +799,7 @@ impl<S: Schedule> RawSched<S> {
                     Ok(_) => {
                         // The last reference, with no handle: nothing can
                         // wake or await the task again.
-                        if new & !FLAGS == 0 && new & TASK == 0 {
+                        if new & HELD == 0 {
                             Self::end_unawaited(ptr);
                         }
                         return false;
@@ -853,18 +853,119 @@ impl<S: Schedule> RawSched<S> {
     /// Completes a run whose `Ok(value)` has no destructor
     /// (`!core::mem::needs_drop::<F::Output>()`).
     ///
+    /// With no awaiter stored, one exchange and no register kept over a call: the other two
+    /// ways are calls in tail position.
+    ///
     /// # Safety
     ///
     /// The caller holds the run's reference, `Ok(value)` is written in the
     /// cell, and `!core::mem::needs_drop::<F::Output>()`.
     #[inline(always)]
-    pub(crate) unsafe fn complete_value_trivial(ptr: *const ()) -> bool {
+    pub(crate) unsafe fn complete_value_trivial(ptr: *const ()) {
         // SAFETY: the run's reference is live until the exchange drops it,
         // and `Ok(value)` needs no drop if unclaimed or cancelled.
         unsafe {
             let header = &Self::head(ptr).header;
-            let mut state = header.state.load(Ordering::Acquire);
-            let mut claimed: Option<Option<Waker>> = None;
+            let state = header.state.load(Ordering::Acquire);
+            if state & AWAITER != 0 {
+                return Self::complete_awaited(ptr, state);
+            }
+            let done = (state & !RUNNING & !SCHEDULED) | COMPLETED;
+            if state & TASK != 0 {
+                // The handle keeps the task.
+                if let Err(actual) = header.state.compare_exchange_weak(
+                    state,
+                    done - REFERENCE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Self::complete_contended(ptr, actual);
+                }
+                return;
+            }
+            let new = (done | CLOSED) - REFERENCE;
+            match header.state.compare_exchange_weak(
+                state,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) if new & HELD == 0 => (header.vtable.destroy)(ptr),
+                Ok(_) => {}
+                Err(actual) => Self::complete_contended(ptr, actual),
+            }
+        }
+    }
+
+    /// [`complete_value_trivial`](Self::complete_value_trivial) for a task whose handle is
+    /// awaited: claims the awaiter, completes, then wakes it. Out of line, so a completion
+    /// nobody awaits keeps no frame for the waker.
+    ///
+    /// # Safety
+    ///
+    /// As [`complete_value_trivial`](Self::complete_value_trivial)'s.
+    #[inline(never)]
+    unsafe fn complete_awaited(ptr: *const (), state: usize) {
+        // SAFETY: the run's reference is live until the exchange drops it.
+        unsafe {
+            let header = &Self::head(ptr).header;
+            // A handle that let go, or the awaiter's cell in use, takes the general way.
+            if state & (TASK | NOTIFYING | REGISTERING) != TASK {
+                return Self::complete_contended(ptr, state);
+            }
+            let waker = match header.claim_seen(state) {
+                Ok(waker) => waker,
+                Err(actual) => return Self::complete_contended(ptr, actual),
+            };
+            let new = ((state & !RUNNING & !SCHEDULED & !AWAITER) | COMPLETED) - REFERENCE;
+            match header.state.compare_exchange_weak(
+                state | NOTIFYING,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                // The handle keeps the task.
+                Ok(_) => {
+                    if let Some(waker) = waker {
+                        wake_caught(waker);
+                    }
+                }
+                Err(actual) => Self::complete_general(ptr, actual, Some(waker)),
+            }
+        }
+    }
+
+    /// [`complete_value_trivial`](Self::complete_value_trivial) once an exchange found the word
+    /// changed, or the awaiter's cell was another's, with nothing claimed yet: a call of its own,
+    /// so that nothing of the claim it starts without takes room in its callers' frames.
+    ///
+    /// # Safety
+    ///
+    /// As [`complete_value_trivial`](Self::complete_value_trivial)'s.
+    #[cold]
+    #[inline(never)]
+    unsafe fn complete_contended(ptr: *const (), state: usize) {
+        // SAFETY: the caller's contract.
+        unsafe { Self::complete_general(ptr, state, None) }
+    }
+
+    /// The completion for any word: `claimed` is the awaiter, if this completion has claimed it
+    /// already.
+    ///
+    /// # Safety
+    ///
+    /// As [`complete_value_trivial`](Self::complete_value_trivial)'s.
+    #[cold]
+    #[inline(never)]
+    unsafe fn complete_general(
+        ptr: *const (),
+        mut state: usize,
+        mut claimed: Option<Option<Waker>>,
+    ) {
+        // SAFETY: the run's reference is live until the exchange drops it,
+        // and `Ok(value)` needs no drop if unclaimed or cancelled.
+        unsafe {
+            let header = &Self::head(ptr).header;
             let last = loop {
                 if claimed.is_none()
                     && state & AWAITER != 0
@@ -890,7 +991,7 @@ impl<S: Schedule> RawSched<S> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break new & !FLAGS == 0 && new & TASK == 0,
+                    Ok(_) => break new & HELD == 0,
                     Err(actual) => state = actual,
                 }
             };
@@ -900,7 +1001,6 @@ impl<S: Schedule> RawSched<S> {
             if let Some(Some(waker)) = claimed {
                 wake_caught(waker);
             }
-            false
         }
     }
 
@@ -958,7 +1058,7 @@ impl<S: Schedule> RawSched<S> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break new & !FLAGS == 0 && new & TASK == 0,
+                    Ok(_) => break new & HELD == 0,
                     Err(actual) => state = actual,
                 }
             };
@@ -1012,7 +1112,7 @@ impl<S: Schedule> RawSched<S> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break new & !FLAGS == 0 && new & TASK == 0,
+                    Ok(_) => break new & HELD == 0,
                     Err(actual) => state = actual,
                 }
             };
@@ -1068,7 +1168,7 @@ impl<S: Schedule> RawSched<S> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break new & !FLAGS == 0 && new & TASK == 0,
+                    Ok(_) => break new & HELD == 0,
                     Err(actual) => state = actual,
                 }
             };
@@ -1292,7 +1392,7 @@ where
                     cell.head.schedule.pending(&header.links);
                     if state & (CLOSED | SCHEDULED) == 0 {
                         let new = (state & !RUNNING) - REFERENCE;
-                        if new & !FLAGS != 0 || new & TASK != 0 {
+                        if new & HELD != 0 {
                             match header.state.compare_exchange_weak(
                                 state,
                                 new,
@@ -1329,10 +1429,13 @@ where
                     });
                 },
             );
-            if (dropped.is_some() || cell.head.schedule.has_hooks())
-                && let Some(panic) = (S::RAW_OPS.ended_with_drop)(ptr, dropped)
-            {
-                return Self::finish_ready_drop_panicked(ptr, value, panic);
+            if dropped.is_some() || cell.head.schedule.has_hooks() {
+                if let Some(panic) = (S::RAW_OPS.ended_with_drop)(ptr, dropped) {
+                    return Self::finish_ready_drop_panicked(ptr, value, panic);
+                }
+            } else {
+                // There is none: said so, no check of it is left for the end.
+                core::mem::forget(dropped);
             }
             cell.core
                 .with_mut(|core| (*core).output = ManuallyDrop::new(Ok(value)));
@@ -1342,7 +1445,8 @@ where
                 }
                 false
             } else {
-                (S::RAW_OPS.complete_value_trivial)(ptr)
+                (S::RAW_OPS.complete_value_trivial)(ptr);
+                false
             }
         }
     }
