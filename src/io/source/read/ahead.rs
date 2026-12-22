@@ -129,8 +129,12 @@ impl Ahead {
     /// Takes the first piece off; the next becomes the first.
     #[inline(always)]
     fn pop_front(&mut self) -> Option<Piece> {
-        let next = self.rest.pop_front();
-        core::mem::replace(&mut self.first, next)
+        let first = self.first.take();
+        // The usual one has none behind it: no empty piece is moved into its place.
+        if !self.rest.is_empty() {
+            self.first = self.rest.pop_front();
+        }
+        first
     }
 
     /// Adds bytes that came after those held.
