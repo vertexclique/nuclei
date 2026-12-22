@@ -2,8 +2,10 @@ name: vs tokio
 
 # Two nuclei trees against each other and against tokio and monoio, on a hosted runner:
 # instructions per operation under cachegrind (benches/vs_tokio_ci.sh), and the code each tree
-# adds to an application of four crates (benches/size_ci.sh). To compare other trees, change
-# the three values under `env` and push this branch.
+# adds to an application of four crates (benches/size_ci.sh), and where the instructions of a row
+# go (benches/attribute_ci.sh). To compare other trees, change the three values under `env` and
+# push this branch; a job runs when the pushed commit's subject names it: [counts], [size],
+# [attr].
 on:
   push:
     branches: [bench/vs-tokio-ci]
@@ -25,6 +27,7 @@ env:
 jobs:
   counts:
     name: ${{ matrix.profile }} - ${{ matrix.modes }}
+    if: contains(github.event.head_commit.message, '[counts]')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -67,6 +70,7 @@ jobs:
 
   size:
     name: code size and build time
+    if: contains(github.event.head_commit.message, '[size]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -100,3 +104,43 @@ jobs:
 
       - name: the two
         run: column -t -s "$(printf '\t')" size_ci.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+
+  attribution:
+    name: ${{ matrix.row }}
+    if: contains(github.event.head_commit.message, '[attr]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        row:
+          - gate io_uring block_on 20000 60000
+          - gate io_uring spawn_join 10000 30000
+          - gate io_uring mpsc 10000 30000
+          - default io_uring tcp 2000 6000
+          - default epoll tcp 2000 6000
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: trees/base
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.HEAD_REF }}
+          path: trees/head
+
+      - name: the trees compared
+        run: |
+          test "$(git -C trees/base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C trees/head rev-parse HEAD)" = "$HEAD_SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: where the instructions go
+        run: bash benches/attribute_ci.sh ${{ matrix.row }}
