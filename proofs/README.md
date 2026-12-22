@@ -250,8 +250,9 @@ brings that behaviour back and must fail), and nuclei's task drops the future in
 decrement instead.
 
 A run that completes lets go of its reference in the completion's own exchange, the awaiter's
-waker taken just before it with the notifier's flag held across the exchange (`Header::claim`,
-`RawTask::run`): a handle that sees the completion holds the last reference, so its drop frees
+waker taken just before it with the notifier's flag held across the exchange (`Header::claim_seen`
+or `Header::claim`, `RawTask::run`): a handle that sees the completion holds the last reference, so
+its drop frees
 the task on the handle's thread, and the task's memory is back in the cache of the thread that
 awaits it before that thread goes on. An output no handle takes is taken out before that
 exchange and dropped after it, the task let go of, before the awaiter's wake. A registration of
@@ -339,8 +340,9 @@ waker left in the cell, which the free drops with the memory, `AwaiterOnce`), an
 poll it with a new waker after each sleep (`HandleWakers = 2`). An abort handle (`AbortHandle`) is
 a waker clone, one reference, on a thread of its own: it cancels the task, then is dropped. The
 run's completion decides its claim of the awaiter on the word it read before the future's drop,
-which a cancel's notify may have made stale: the claim then holds NOTIFYING over an empty cell
-until its exchange, and a registration in that window wakes its own waker. 23 more
+which a cancel's notify may have made stale: the claim (`Header::claim`'s; `Header::claim_seen`
+fails on a word that changed) then holds NOTIFYING over an empty cell until its exchange, and a
+registration in that window wakes its own waker. 23 more
 configurations: 8 that must pass (the stopped push, awaited and cancelled with two runners; the
 handle that gives up, alone and with two runners; the poll and detach; the abort handle with an
 awaiting handle and a detached one; two wakers), 10 mutations (a push that takes no `keep`, a
@@ -354,7 +356,7 @@ ignores the flags, two threads in the cell at once, `OneAtTheCell`), and 5 witne
 thread dropping the future, the handle's cancel taking its own stored waker, the abort, a
 registration meeting a notification with an older waker stored, a claim on a stale word finding
 the cell empty). A registration that a notification met while it stored its waker takes the waker
-back and wakes it (`Header::register`'s second loop); removed, nothing in the model sleeps for
+back and wakes it (`Header::end_register`); removed, nothing in the model sleeps for
 good: every notifier but the completion changes the word before it takes, and the registration
 looks at the word again after it stores, and the completion's exchange fails on the word the
 registration changed and claims the waker then. The guard saves a poll, not a wake, so it has no
@@ -574,7 +576,7 @@ close in two steps, each break `ListConsistent`; a record let go before its list
 that finds the list closed, one that finds it full, the next owner taking back a block the first
 allocated). 3 more configurations run an owner's task that ends on the owner's own thread after
 its cache went (a thread-local dropped after the cache's as the thread ends, `Late`): the free
-finds no cache and takes the freeing threads' path to the block's record, its own (`keep_slow`,
+finds no cache and takes the freeing threads' path to the block's record, its own (`keep`,
 `give_back`), refused while the list is closed and pushed onto the next owner's list once that
 one opened it; the push is the same steps whichever thread runs them, so a freeing thread runs
 them in the model. 2 must pass (the safety properties above, and `Terminates`) and a witness

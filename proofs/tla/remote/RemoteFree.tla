@@ -18,7 +18,7 @@
 (* may end on the owner's own thread after its cache went (a thread-local *)
 (* dropped after the cache's, as the thread ends): its free finds no      *)
 (* cache and takes the freeing threads' path to the block's record, its   *)
-(* own (`keep_slow`, `give_back`): refused while closed, pushed onto the  *)
+(* own (`keep`, `give_back`): refused while closed, pushed onto the       *)
 (* list of the next owner once that one opened it. The push is the same   *)
 (* steps whichever thread runs them and none of them looks at who that    *)
 (* is, so the model hands the block to a freeing thread to run them.      *)
@@ -158,7 +158,7 @@ O_drop:
 O_release:
     claimed := FALSE;
     \* (Late) Then the late task's free: no cache any more, so the block goes to its record, by
-    \* the freeing threads' path (`keep_slow`'s `give_back`), which a freeing thread runs here.
+    \* the freeing threads' path (`keep`'s `give_back`), which a freeing thread runs here.
     if late # Null then
         with f \in Foreign do where[late] := f; end with;
         late := Null;

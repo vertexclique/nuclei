@@ -218,7 +218,8 @@ macro destroy(by) begin
     if ~("free" \in Panics /\ Mutation = "free_skips") then
         freed := TRUE;                       \* the memory goes back
         frees := frees + 1;                  \* (record) once more
-        \* A waker still in the awaiter cell goes with what the memory holds (`drop_in_place`).
+        \* A waker still in the awaiter cell goes with what the memory holds (`drop_head`: with
+        \* none there, the schedule is dropped alone).
         \* MUTATION destroy_keeps_awaiter: the free leaves it there, never dropped (a leak of
         \* the awaiter's own task).
         if Mutation # "destroy_keeps_awaiter" then slot := 0; end if;
@@ -619,18 +620,23 @@ R_outcome:
         shutFate := IF Mutation = "shutdown_aborts" THEN "aborted" ELSE "told";
     end if;
 R_claim:
-    \* `Header::claim`, when the word the run read shows a stored waker it has not claimed:
-    \* fetch_or(NOTIFYING). A registration or a notification in progress keeps the cell and
-    \* the flag, and the waker is theirs to wake. On a stale word the cell may be empty now:
-    \* the claim holds NOTIFYING over nothing until the exchange, and a registration meanwhile
-    \* wakes its own waker (`G_try`).
+    \* `Header::claim_seen` (one exchange from the word the run read) or `Header::claim`
+    \* (fetch_or(NOTIFYING)), when that word shows a stored waker the run has not claimed. A
+    \* registration or a notification in progress keeps the cell and the flag, and the waker is
+    \* theirs to wake: the fetch_or raises NOTIFYING all the same; the exchange, which fails on
+    \* the changed word, and a completion that read a word with a flag up, leave it as it is.
+    \* On a stale word the cell may be empty now (`Header::claim`'s way: the exchange fails on
+    \* a word that changed): the claim holds NOTIFYING over nothing until the exchange, and a
+    \* registration meanwhile wakes its own waker (`G_try`).
     if seenAwt /\ ~claimed then
         touch();
         if ~(ntf \/ reg) then
             claimed := TRUE;
             claimNow := TRUE;
+            ntf := TRUE;
+        else
+            either ntf := TRUE; or skip; end either;
         end if;
-        ntf := TRUE;
     end if;
 R_claim_cell:
     \* The cell is the run's: it takes the waker, NOTIFYING held until the exchange below.

@@ -88,7 +88,7 @@ variables
 define
 end define
 
-\* Wakes the receiver's task (`rx_waker.wake()`): the cell gives its waker
+\* Wakes the receiver's task (`wakers.rx.wake()`): the cell gives its waker
 \* up and the task it belongs to is told.
 macro wake_rx() begin
     if ~(valueSent \/ txDropped) then
@@ -101,7 +101,7 @@ macro wake_rx() begin
     end if;
 end macro;
 
-\* Wakes the sender's task (`tx_waker.wake()`): as above, for a sender that
+\* Wakes the sender's task (`wakers.tx.wake()`): as above, for a sender that
 \* waits in closed().
 macro wake_tx() begin
     if ~rxClosed then
@@ -281,7 +281,7 @@ R_look:
         goto R_register;           \* nothing yet: a recv will register
     end if;
 R_register:
-    \* The waker goes into the receiver's cell (`rx_waker.register`).
+    \* The waker goes into the receiver's cell (`wakers.rx.register`).
     rxRegistered := TRUE;
     \* MUTATION rx_no_recheck: the receiver sleeps without looking again.
     if Mutation = "rx_no_recheck" then
