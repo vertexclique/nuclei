@@ -95,7 +95,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use super::atomic_waker::AtomicWaker;
-use super::internal::{AtomicUsize, BlockArc, Ordering, UnsafeCell};
+use super::internal::{AtomicUsize, BlockArc, Ordering, UnsafeCell, block_arc_with};
 
 /// The sender wrote the value and published it, in the same step that
 /// raised `TX_DROPPED`.
@@ -284,7 +284,7 @@ impl<T> Inner<T> {
 /// assert_eq!(rx.try_recv(), Ok("hello"));
 /// ```
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    let inner = BlockArc::new(Inner::new());
+    let inner = block_arc_with(Inner::new);
     let tx = Sender {
         inner: Some(BlockArc::clone(&inner)),
     };

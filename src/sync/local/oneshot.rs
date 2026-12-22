@@ -101,7 +101,7 @@ fn wake(slot: &Cell<Option<Waker>>) {
 /// });
 /// ```
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    let inner = Rc::new(Inner {
+    let inner = Rc::new_with(|| Inner {
         state: Cell::new(0),
         value: UnsafeCell::new(None),
         rx_waker: Cell::new(None),

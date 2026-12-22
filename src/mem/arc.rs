@@ -35,8 +35,10 @@ unsafe impl<T: Send + Sync> Sync for BlockArc<T> {}
 impl<T> Unpin for BlockArc<T> {}
 
 impl<T> BlockArc<T> {
-    /// `value`, shared, with one handle.
-    pub(crate) fn new(value: T) -> Self {
+    /// What `value` makes, shared, with one handle: made once the block is there, so it is written
+    /// in place and not copied from the stack.
+    #[inline]
+    pub(crate) fn new_with(value: impl FnOnce() -> T) -> Self {
         let (ptr, owner) = super::alloc(Layout::new::<Block<T>>());
         let ptr = ptr.cast::<Block<T>>();
         // SAFETY: fresh memory of the block's layout, written once here.
@@ -44,7 +46,7 @@ impl<T> BlockArc<T> {
             ptr.as_ptr().write(Block {
                 count: AtomicUsize::new(1),
                 owner,
-                value,
+                value: value(),
             });
         }
         Self {
@@ -127,7 +129,7 @@ mod tests {
     #[test]
     fn the_value_is_dropped_once_with_its_last_handle() {
         let drops = Counter::new(0);
-        let a = BlockArc::new(Counted(&drops));
+        let a = BlockArc::new_with(|| Counted(&drops));
         let b = a.clone();
         drop(a);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -137,7 +139,7 @@ mod tests {
 
     #[test]
     fn handles_on_two_threads_share_one_value() {
-        let a = BlockArc::new(Counter::new(0));
+        let a = BlockArc::new_with(|| Counter::new(0));
         let b = a.clone();
         std::thread::spawn(move || {
             b.fetch_add(1, Ordering::SeqCst);
@@ -152,10 +154,10 @@ mod tests {
     #[test]
     fn a_block_dropped_last_elsewhere_comes_back_to_its_thread() {
         std::thread::spawn(|| {
-            let a = BlockArc::new([0u64; 16]);
+            let a = BlockArc::new_with(|| [0u64; 16]);
             let addr = core::ptr::from_ref(&*a) as usize;
             std::thread::spawn(move || drop(a)).join().unwrap();
-            let b = BlockArc::new([1u64; 16]);
+            let b = BlockArc::new_with(|| [1u64; 16]);
             assert_eq!(core::ptr::from_ref(&*b) as usize, addr);
         })
         .join()

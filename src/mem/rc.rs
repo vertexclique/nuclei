@@ -33,9 +33,10 @@ struct Block<T> {
 impl<T> Unpin for BlockRc<T> {}
 
 impl<T> BlockRc<T> {
-    /// `value`, shared, with one handle.
+    /// What `value` makes, shared, with one handle: made once the block is there, so it is written
+    /// in place and not copied from the stack.
     #[inline]
-    pub(crate) fn new(value: T) -> Self {
+    pub(crate) fn new_with(value: impl FnOnce() -> T) -> Self {
         let (ptr, owner) = super::alloc(Layout::new::<Block<T>>());
         let ptr = ptr.cast::<Block<T>>();
         // SAFETY: fresh memory of the block's layout, written once here.
@@ -43,7 +44,7 @@ impl<T> BlockRc<T> {
             ptr.as_ptr().write(Block {
                 count: Cell::new(1),
                 owner,
-                value,
+                value: value(),
             });
         }
         Self {
