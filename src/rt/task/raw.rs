@@ -338,13 +338,47 @@ impl<S: Schedule> RawSched<S> {
         unsafe { &Self::head(runnable.ptr.as_ptr()).schedule }
     }
 
+    /// Wakes the task, spending the waker's reference. An idle task, the common one, takes one
+    /// test and one exchange; any other goes to [`wake_general`](Self::wake_general).
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is the task of a waker whose reference this takes.
     #[inline(always)]
     pub(crate) unsafe fn wake(ptr: *const ()) {
         // SAFETY: a waker refers to a live task, and this one's reference is
         // spent below exactly once.
         unsafe {
             let header = &Self::head(ptr).header;
-            let mut state = header.state.load(Ordering::Acquire);
+            let state = header.state.load(Ordering::Acquire);
+            if state & (SCHEDULED | RUNNING | COMPLETED | CLOSED) != 0 {
+                return Self::wake_general(ptr, state);
+            }
+            match header.state.compare_exchange_weak(
+                state,
+                state | SCHEDULED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                // The waker's reference becomes the runnable's.
+                Ok(_) => Self::schedule(ptr, ScheduleInfo::new(false)),
+                Err(actual) => Self::wake_general(ptr, actual),
+            }
+        }
+    }
+
+    /// [`wake`](Self::wake) for any word, `state` the last seen: a task that is not idle, or whose
+    /// word changed under the first exchange.
+    ///
+    /// # Safety
+    ///
+    /// As [`wake`](Self::wake)'s.
+    #[inline(never)]
+    unsafe fn wake_general(ptr: *const (), mut state: usize) {
+        // SAFETY: a waker refers to a live task, and this one's reference is
+        // spent below exactly once.
+        unsafe {
+            let header = &Self::head(ptr).header;
             loop {
                 if state & (COMPLETED | CLOSED) != 0 {
                     Self::drop_waker_cold(ptr);
@@ -375,13 +409,50 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
+    /// Wakes the task, the waker keeping its reference, as [`wake`](Self::wake) does.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is the task of a live waker.
     #[inline(always)]
     pub(crate) unsafe fn wake_by_ref(ptr: *const ()) {
         // SAFETY: a waker refers to a live task, which it keeps alive while
         // the schedule runs.
         unsafe {
             let header = &Self::head(ptr).header;
-            let mut state = header.state.load(Ordering::Acquire);
+            let state = header.state.load(Ordering::Acquire);
+            if state & (SCHEDULED | RUNNING | COMPLETED | CLOSED) != 0 {
+                return Self::wake_by_ref_general(ptr, state);
+            }
+            match header.state.compare_exchange_weak(
+                state,
+                // An idle task gets a reference for its new runnable.
+                (state | SCHEDULED) + REFERENCE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if state > isize::MAX as usize {
+                        std::process::abort();
+                    }
+                    Self::schedule(ptr, ScheduleInfo::new(false));
+                }
+                Err(actual) => Self::wake_by_ref_general(ptr, actual),
+            }
+        }
+    }
+
+    /// [`wake_by_ref`](Self::wake_by_ref) for any word, as [`wake_general`](Self::wake_general).
+    ///
+    /// # Safety
+    ///
+    /// As [`wake_by_ref`](Self::wake_by_ref)'s.
+    #[inline(never)]
+    unsafe fn wake_by_ref_general(ptr: *const (), mut state: usize) {
+        // SAFETY: a waker refers to a live task, which it keeps alive while
+        // the schedule runs.
+        unsafe {
+            let header = &Self::head(ptr).header;
             loop {
                 if state & (COMPLETED | CLOSED) != 0 {
                     return;
