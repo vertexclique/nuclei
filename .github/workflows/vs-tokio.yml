@@ -21,8 +21,8 @@ env:
   # master, nuclei 0.5.10.
   BASE_SHA: 3731c408b7793df3a3640f54b70d824a82a4e270
   # Pull request 64.
-  HEAD_REF: refs/heads/pr64-fixes
-  HEAD_SHA: 7bcdde54adcd56987d571a12fd43e72df5b2e06c
+  HEAD_REF: refs/heads/pr64-series
+  HEAD_SHA: 012d50be9e71c96783b682fd4cfe77b2e7f4f839
 
 jobs:
   counts:
