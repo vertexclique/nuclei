@@ -1,0 +1,102 @@
+name: vs tokio
+
+# Two nuclei trees against each other and against tokio and monoio, on a hosted runner:
+# instructions per operation under cachegrind (benches/vs_tokio_ci.sh), and the code each tree
+# adds to an application of four crates (benches/size_ci.sh). To compare other trees, change
+# the three values under `env` and push this branch.
+on:
+  push:
+    branches: [bench/vs-tokio-ci]
+
+concurrency:
+  group: vs-tokio-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # master, nuclei 0.5.10.
+  BASE_SHA: 3731c408b7793df3a3640f54b70d824a82a4e270
+  # Pull request 64.
+  HEAD_REF: refs/pull/64/head
+  HEAD_SHA: 04efabc9027b0f6e3e198b29b16acab62ddb19e4
+
+jobs:
+  counts:
+    name: ${{ matrix.profile }} - ${{ matrix.modes }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, fat]
+        modes:
+          - block_on mpsc timeout spawn_join spawn_blocking sleep oneshot local_mpsc local_oneshot
+          - tcp unix_dgram udp unix_stream tcp_split
+          - tcp_asyncrw tcp_many tcp_2w bulk file_read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: trees/base
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.HEAD_REF }}
+          path: trees/head
+
+      # A pull request that moved since is another tree: the job says so and stops.
+      - name: the trees compared
+        run: |
+          test "$(git -C trees/base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C trees/head rev-parse HEAD)" = "$HEAD_SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: compiler
+        run: rustc -Vv
+
+      - name: counts
+        run: bash benches/vs_tokio_ci.sh ${{ matrix.profile }} ${{ matrix.modes }}
+
+  size:
+    name: code size and build time
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: trees/base
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.HEAD_REF }}
+          path: trees/head
+
+      - name: the trees compared
+        run: |
+          test "$(git -C trees/base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C trees/head rev-parse HEAD)" = "$HEAD_SHA"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: compiler
+        run: rustc -Vv
+
+      - name: base
+        run: bash benches/size_ci.sh base trees/base
+
+      - name: head
+        run: bash benches/size_ci.sh head trees/head
+
+      - name: the two
+        run: column -t -s "$(printf '\t')" size_ci.tsv | tee -a "$GITHUB_STEP_SUMMARY"
