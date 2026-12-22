@@ -160,19 +160,33 @@ impl Handle<StdFile> {
     where
         B: IoBufMut,
     {
+        let mut tried = false;
+        if self.is_regular()
+            && let Some(file) = self.file.get()
+        {
+            match file.read_now(&mut buf) {
+                ReadNow::Read(n) => return (Ok(n), buf),
+                ReadNow::Tried => tried = true,
+                ReadNow::Not => {}
+            }
+        }
+        self.read_owned_waiting(buf, tried).await
+    }
+
+    /// [`read_owned`](Self::read_owned) of a read not made before its future: a stream's, a
+    /// file's first, one that waits. One future for them all, so a read made at once leaves one
+    /// place to look at as it is dropped. `tried`: the page cache was asked for it already.
+    async fn read_owned_waiting<B>(&self, buf: B, tried: bool) -> (io::Result<usize>, B)
+    where
+        B: IoBufMut,
+    {
         if !self.is_regular() {
             return self.source().read_owned(buf).await;
         }
-        let file = match self.file() {
-            Ok(file) => file,
-            Err(err) => return (Err(err), buf),
-        };
-        let tried = match file.read_now(&mut buf) {
-            ReadNow::Read(n) => return (Ok(n), buf),
-            ReadNow::Tried => true,
-            ReadNow::Not => false,
-        };
-        file.read_owned(buf, tried).await
+        match self.file() {
+            Ok(file) => file.read_owned(buf, tried).await,
+            Err(err) => (Err(err), buf),
+        }
     }
 
     /// Writes all of `buf` at the cursor (at the end, for a file opened to
