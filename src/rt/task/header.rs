@@ -188,6 +188,30 @@ impl Header {
             Ordering::Relaxed,
         );
 
+        // The common registration: no notifier came, and one exchange gives the cell up.
+        let state = match self.state.compare_exchange_weak(
+            state,
+            (state & !REGISTERING) | AWAITER,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // No flag is held: a user waker that panics here is caught.
+                if let Some(old) = old {
+                    drop_caught(old);
+                }
+                return;
+            }
+            Err(actual) => actual,
+        };
+        self.end_register(state, old);
+    }
+
+    /// The end of a [`register`](Self::register) whose first exchange found the word changed to
+    /// `state`; `old` is the waker it replaced.
+    #[cold]
+    #[inline(never)]
+    fn end_register(&self, mut state: usize, old: Option<Waker>) {
         let mut missed = None;
         loop {
             // A notifier came while the waker was stored: it took nothing, so
