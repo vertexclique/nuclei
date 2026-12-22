@@ -678,12 +678,14 @@ impl<S: Schedule> RawSched<S> {
             let head = ptr.cast_mut().cast::<CellHead<S>>();
             let header = &(*head).header;
             super::names::forget(header.id);
-            let owner = header.owner;
             // What the memory holds (the schedule, a stored waker) may panic
             // as it goes: the memory is freed all the same.
             if let Some(panic) = caught::catch(|| core::ptr::drop_in_place(head)) {
                 lost_freeing(panic);
             }
+            // Read only now, so no register keeps it over the drop: it has no
+            // drop of its own, and is there until the memory goes.
+            let owner = (*head).header.owner;
             // SAFETY: the memory came from `mem::alloc` with class `CLASS`
             // and `owner`, and nothing uses it now.
             crate::mem::free_class_const::<CLASS>(NonNull::new_unchecked(head.cast()), owner);

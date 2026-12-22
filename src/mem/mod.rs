@@ -204,8 +204,24 @@ mod cache {
     pub(super) struct Cache(UnsafeCell<Lists>);
 
     impl Lists {
+        /// [`keep`](Self::keep) into a list with room made and left; `false`, nothing done, for
+        /// any other.
+        #[inline(always)]
+        fn keep_in_room(&mut self, class: usize, ptr: NonNull<u8>) -> bool {
+            let blocks = &mut self.lists[class];
+            let len = blocks.len();
+            if len >= kept(class) || len == blocks.capacity() {
+                return false;
+            }
+            // SAFETY: `len` is below the capacity: never above it, and not at it.
+            unsafe {
+                blocks.as_mut_ptr().add(len).write(ptr);
+                blocks.set_len(len + 1);
+            }
+            true
+        }
+
         /// Keeps `ptr`, a block of `class`; `false` if the list is full.
-        #[inline]
         fn keep(&mut self, class: usize, ptr: NonNull<u8>) -> bool {
             let blocks = &mut self.lists[class];
             let len = blocks.len();
@@ -217,12 +233,7 @@ mod cache {
             if len == blocks.capacity() {
                 blocks.reserve_exact(kept(class));
             }
-            // SAFETY: `len` is below the capacity, just checked or made.
-            unsafe {
-                blocks.as_mut_ptr().add(len).write(ptr);
-                blocks.set_len(len + 1);
-            }
-            true
+            self.keep_in_room(class, ptr)
         }
 
         /// Takes the blocks given back to `record` (this thread's): kept,
@@ -363,21 +374,20 @@ mod cache {
         .unwrap_or((None, Owner::NONE))
     }
 
+    /// Keeps `ptr`, a block of `class` from `owner`, where that is one store: this thread's own
+    /// block, into a list with room. `false`, nothing done, for any other, which is [`keep`]'s.
+    #[inline(always)]
+    pub(super) fn keep_here(class: usize, ptr: NonNull<u8>, owner: Owner) -> bool {
+        match fast() {
+            Some((lists, record)) if ptr::eq(owner.0, record) => lists.keep_in_room(class, ptr),
+            _ => false,
+        }
+    }
+
     /// Keeps `ptr`, a block of `class` from `owner`: back to its owner if
     /// that is another thread, else (or if the owner's list refuses it) in
     /// this thread's cache; `false` if neither takes it.
-    #[inline]
     pub(super) fn keep(class: usize, ptr: NonNull<u8>, owner: Owner) -> bool {
-        if let Some((lists, record)) = fast()
-            && ptr::eq(owner.0, record)
-        {
-            return lists.keep(class, ptr);
-        }
-        keep_slow(class, ptr, owner)
-    }
-
-    #[inline(never)]
-    fn keep_slow(class: usize, ptr: NonNull<u8>, owner: Owner) -> bool {
         // SAFETY: records are never freed.
         let owner = unsafe { owner.0.as_ref() };
         with_lists(|lists, record| {
@@ -409,6 +419,10 @@ mod cache {
 
     pub(super) fn held() -> usize {
         0
+    }
+
+    pub(super) fn keep_here(_class: usize, _ptr: NonNull<u8>, _owner: Owner) -> bool {
+        false
     }
 
     pub(super) fn keep(_class: usize, _ptr: NonNull<u8>, _owner: Owner) -> bool {
@@ -449,14 +463,37 @@ pub(crate) fn alloc(layout: Layout) -> (NonNull<u8>, Owner) {
 #[inline]
 pub(crate) unsafe fn free(ptr: NonNull<u8>, layout: Layout, owner: Owner) {
     match class_of(layout) {
-        Some(class) => {
-            if !cache::keep(class, ptr, owner) {
-                // SAFETY: allocated with the class's layout.
-                unsafe { std::alloc::dealloc(ptr.as_ptr(), block(class)) };
-            }
-        }
+        // SAFETY: the caller's contract.
+        Some(class) => unsafe { free_class(class, ptr, owner) },
         // SAFETY: allocated with `layout` itself.
         None => unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) },
+    }
+}
+
+/// [`free`] for a block of `class`.
+///
+/// # Safety
+///
+/// As [`free`]'s, `class` the class of the layout.
+#[inline(always)]
+unsafe fn free_class(class: usize, ptr: NonNull<u8>, owner: Owner) {
+    if !cache::keep_here(class, ptr, owner) {
+        // SAFETY: the caller's contract; the block was not kept.
+        unsafe { free_class_elsewhere(class, ptr, owner) };
+    }
+}
+
+/// [`free_class`] for a block of another thread's, or with no room made for it here: out of
+/// line and the caller's last call, so the common free keeps no register over it.
+///
+/// # Safety
+///
+/// As [`free_class`]'s.
+#[inline(never)]
+unsafe fn free_class_elsewhere(class: usize, ptr: NonNull<u8>, owner: Owner) {
+    if !cache::keep(class, ptr, owner) {
+        // SAFETY: allocated with the class's layout.
+        unsafe { std::alloc::dealloc(ptr.as_ptr(), block(class)) };
     }
 }
 
@@ -469,10 +506,8 @@ pub(crate) unsafe fn free(ptr: NonNull<u8>, layout: Layout, owner: Owner) {
 #[inline(always)]
 pub(crate) unsafe fn free_class_const<const CLASS: usize>(ptr: NonNull<u8>, owner: Owner) {
     const { assert!(CLASS < CLASSES) };
-    if !cache::keep(CLASS, ptr, owner) {
-        // SAFETY: allocated with the class's layout.
-        unsafe { std::alloc::dealloc(ptr.as_ptr(), block(CLASS)) };
-    }
+    // SAFETY: the caller's contract.
+    unsafe { free_class(CLASS, ptr, owner) };
 }
 
 /// [`free`] for an uncached layout (`class_of(layout).is_none()`).

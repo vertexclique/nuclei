@@ -97,11 +97,14 @@ impl<T> BlockRc<T> {
     /// The last handle's drop: the value's, then the block's.
     #[inline(never)]
     fn drop_last(&mut self) {
-        let owner = self.block().owner;
         // SAFETY: the last handle: nothing reaches the block now. The value
-        // is dropped in place, then its memory goes back where it came from.
+        // is dropped in place, then its memory goes back where it came from:
+        // the owner, which has no drop, is read only then, so no register
+        // keeps it over the value's.
         unsafe {
-            core::ptr::drop_in_place(self.ptr.as_ptr());
+            let block = self.ptr.as_ptr();
+            core::ptr::drop_in_place(&raw mut (*block).value);
+            let owner = (*block).owner;
             super::free(self.ptr.cast(), Layout::new::<Block<T>>(), owner);
         }
     }
