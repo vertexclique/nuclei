@@ -21,6 +21,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::future::Future;
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
@@ -35,8 +36,32 @@ const TX_DROPPED: u8 = 0b100;
 struct Inner<T> {
     state: Cell<u8>,
     value: UnsafeCell<Option<T>>,
-    rx_waker: Cell<Option<Waker>>,
-    tx_waker: Cell<Option<Waker>>,
+    wakers: Wakers,
+}
+
+/// The two halves' wakers. Both are gone by the time the channel is, but for a waker's code that
+/// put one back: the drop looks at the two at once and carries nothing of theirs.
+struct Wakers {
+    rx: ManuallyDrop<Cell<Option<Waker>>>,
+    tx: ManuallyDrop<Cell<Option<Waker>>>,
+}
+
+impl Wakers {
+    /// Drops what the cells still hold, the receiver's first.
+    #[cold]
+    #[inline(never)]
+    fn drop_held(&mut self) {
+        drop((self.rx.take(), self.tx.take()));
+    }
+}
+
+impl Drop for Wakers {
+    #[inline]
+    fn drop(&mut self) {
+        if self.rx.get_mut().is_some() || self.tx.get_mut().is_some() {
+            self.drop_held();
+        }
+    }
 }
 
 impl<T> Inner<T> {
@@ -104,8 +129,10 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     let inner = Rc::new_with(|| Inner {
         state: Cell::new(0),
         value: UnsafeCell::new(None),
-        rx_waker: Cell::new(None),
-        tx_waker: Cell::new(None),
+        wakers: Wakers {
+            rx: ManuallyDrop::new(Cell::new(None)),
+            tx: ManuallyDrop::new(Cell::new(None)),
+        },
     });
     (
         Sender {
@@ -139,7 +166,7 @@ impl<T> Sender<T> {
         }
         inner.put(value);
         inner.set(VALUE_SENT | TX_DROPPED);
-        wake(&inner.rx_waker);
+        wake(&inner.wakers.rx);
         Ok(())
     }
 
@@ -162,7 +189,7 @@ impl<T> Sender<T> {
         if inner.has(RX_CLOSED) {
             return Poll::Ready(());
         }
-        if register(&inner.tx_waker, cx.waker()) && inner.has(RX_CLOSED) {
+        if register(&inner.wakers.tx, cx.waker()) && inner.has(RX_CLOSED) {
             return Poll::Ready(());
         }
         Poll::Pending
@@ -175,8 +202,8 @@ impl<T> Drop for Sender<T> {
             return;
         };
         inner.set(TX_DROPPED);
-        wake(&inner.rx_waker);
-        drop(inner.tx_waker.take());
+        wake(&inner.wakers.rx);
+        drop(inner.wakers.tx.take());
     }
 }
 
@@ -204,7 +231,7 @@ impl<T> Receiver<T> {
             return;
         };
         inner.set(RX_CLOSED);
-        wake(&inner.tx_waker);
+        wake(&inner.wakers.tx);
     }
 
     /// Whether the receiver completed or failed already.
@@ -248,8 +275,8 @@ impl<T> Drop for Receiver<T> {
             return;
         };
         inner.set(RX_CLOSED);
-        wake(&inner.tx_waker);
-        drop(inner.rx_waker.take());
+        wake(&inner.wakers.tx);
+        drop(inner.wakers.rx.take());
         drop(inner.take());
     }
 }
@@ -267,7 +294,7 @@ impl<T> Future for Receiver<T> {
             panic!("called after complete");
         };
         const DONE: u8 = VALUE_SENT | RX_CLOSED | TX_DROPPED;
-        if !inner.has(DONE) && !(register(&inner.rx_waker, cx.waker()) && inner.has(DONE)) {
+        if !inner.has(DONE) && !(register(&inner.wakers.rx, cx.waker()) && inner.has(DONE)) {
             return Poll::Pending;
         }
         if crate::coop::exhausted(cx.waker()) {
