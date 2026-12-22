@@ -65,6 +65,8 @@ macro_rules! owner_poll {
                     // Taken out here, the `dyn` step holds the waker, so the poll's context
                     // never leaves its frame.
                     let $waker = $wk;
+                    // Made anew: borrowed by this rare way, the usual one's would be kept in memory.
+                    let hooks = $src.hooks_in($io.shard);
                     let poll = held.finish_poll(poll, &mut after, &hooks, &mut |$st, $after| {
                         #[cfg(unix)]
                         $st.drive();
