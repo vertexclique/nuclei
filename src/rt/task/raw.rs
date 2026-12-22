@@ -1110,7 +1110,8 @@ where
             S::RAW_OPS.drop_waker,
         ),
         layout: Layout::new::<Cell<F, S>>(),
-        drop_future_core: if core::mem::needs_drop::<F>() {
+        // A model sees the drop's access to the cell whatever the future is.
+        drop_future_core: if core::mem::needs_drop::<F>() || cfg!(loom) {
             Self::drop_future_core
         } else {
             noop_drop_future

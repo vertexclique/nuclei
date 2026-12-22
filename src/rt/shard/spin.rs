@@ -49,6 +49,35 @@ pub(crate) struct Spin {
     hot: Cell<bool>,
 }
 
+/// The gaps between the looks of one spin.
+struct Gaps {
+    /// When the first look failed.
+    start: Option<Instant>,
+    /// How many pauses the next gap has.
+    pauses: u32,
+}
+
+impl Gaps {
+    /// After a failed look: whether the `budget` is spent, else waits one gap. A call of its own,
+    /// so the clock and the pauses take no registers from the run loop, whose passes that find
+    /// work at once need neither.
+    #[inline(never)]
+    fn spent(&mut self, budget: u32) -> bool {
+        match self.start {
+            None => self.start = Some(Instant::now()),
+            Some(start) if start.elapsed() >= Duration::from_nanos(u64::from(budget)) => {
+                return true;
+            }
+            Some(_) => {}
+        }
+        for _ in 0..self.pauses {
+            core::hint::spin_loop();
+        }
+        self.pauses = (self.pauses * 2).min(SPIN_GAP_MAX);
+        false
+    }
+}
+
 impl Spin {
     pub(super) fn new() -> Self {
         Self {
@@ -79,31 +108,22 @@ impl Spin {
             return Spun::Cold;
         }
         // The first look comes before the clock and the first pause: work already there costs
-        // neither, and the budget runs from a failed look.
-        let mut hit = found();
-        if !hit {
-            let limit = Duration::from_nanos(u64::from(budget));
-            let start = Instant::now();
-            let mut gap = 1;
-            loop {
-                for _ in 0..gap {
-                    core::hint::spin_loop();
-                }
-                gap = (gap * 2).min(SPIN_GAP_MAX);
-                hit = found();
-                if hit || start.elapsed() >= limit {
-                    break;
-                }
+        // neither, and the budget runs from a failed look. `found` has this one call, so it is
+        // inlined too: with a second, a closure this large may stay a function of its own.
+        let mut gaps = Gaps {
+            start: None,
+            pauses: 1,
+        };
+        while !found() {
+            if gaps.spent(budget) {
+                self.budget.set(budget / 2);
+                self.hot.set(false);
+                return Spun::Missed;
             }
         }
-        if hit {
-            self.budget.set((budget * 2).clamp(SPIN_RESTART, SPIN_MAX));
-            self.hot.set(true);
-            return Spun::Hit;
-        }
-        self.budget.set(budget / 2);
-        self.hot.set(false);
-        Spun::Missed
+        self.budget.set((budget * 2).clamp(SPIN_RESTART, SPIN_MAX));
+        self.hot.set(true);
+        Spun::Hit
     }
 
     /// Whether work came soon after a spin or a park, so the next spin runs

@@ -174,7 +174,7 @@ Step:                                                                        \* 
         or                                                                   \* the code calls `X.block_on(f)`: nested on S
             await ~InLoop /\ Len(frames) < MaxStack;                         \* code runs, room left
             with x \in Runtimes do                                           \* any runtime
-                \* `block_on_here`: x current, then the decision. Fixed: foreign when x is not L
+                \* `block_on_with`, `block_on_here`: x current, then the decision. Fixed: foreign when x is not L
                 \* (`Shard::serving`). MUTATION previous_decides: foreign when x is not the runtime the
                 \* call found, the loop then run under that one (as the first wheel-per-runtime change
                 \* had it). MUTATION no_switch: never foreign, the loop under x (as before both).

@@ -308,7 +308,7 @@ the future's drop (and the terminate hook after it), an output nobody takes, wha
 as it is freed, a hook around the poll, and the shutdown on a task's panic. Each panic is caught
 where it happens. A panic of a hook or of the future's drop is the task's outcome for its handle,
 even one that cancelled: a cancel whose future's drop panicked ends as a completion with that
-panic, closed no more (`RawTask::settle_panicked`), and a completion with a panic keeps it for a
+panic, closed no more (`RawSched::settle_panicked`), and a completion with a panic keeps it for a
 handle that cancelled during the poll; a handle that waited for a closed task's future looks again
 once it is gone. With no handle left, a panic is logged. With `Shutdown`, a runner may drop a
 runnable instead of running it (`drop_runnable`). 22 more configurations: 8 that must pass
@@ -2720,7 +2720,7 @@ clears only its own.
 ## The run loop's looks at its driver
 
 `loop` (`tla/loop/RunLoop.tla`) checks how often a shard's run loop looks at its IO driver
-(`src/rt/shard.rs`, `Shard::block_on`). Each turn, in any order, either a task runs, or no
+(`src/rt/shard/run.rs`, `Shard::run_loop`). Each turn, in any order, either a task runs, or no
 task runs and the future woke itself again, or nothing is ready and the loop spins and parks
 (both look). Every `N` task runs bring a look without waiting, and so do every `N` turns of
 the future's own. The code counts the runs down to the next one that weighs a look (the `N`th,
@@ -3183,7 +3183,7 @@ semaphore's pass wakes its front waiter and serves nobody else until it acts (`P
 `RawSemaphore`, `wants_drain` in `src/sync/queue.rs`). A waiter in `Stalls` is never polled again
 once it queued (a `join!` branch while its task blocks elsewhere, a future kept or forgotten, a
 bound task leaked when its home thread is gone, `src/rt/handoff/home.rs`); a pair in `Nest` is a
-nested blocking wait on one thread (`blocking` in `src/sync/internal.rs`, a `Shard::block_on`
+nested blocking wait on one thread (`blocking` in `src/sync/internal.rs`, a `Shard::block_on_erased`
 frame in `src/rt/shard/run.rs` that polls only its own future), whose outer waiter is polled only
 once the inner one ended. 6 configurations: 1 that must pass (two waiters always polled again:
 one at a time, and both end, `OthersEnd`); 1 mutation (a release that hands the lock to nobody,
@@ -3208,7 +3208,7 @@ through the release's pass, which hands it to a thread that queued for it in bet
 whose first attempt fails queues, and a grant in the poll that queued it (its own queueing's pass,
 or its retry) spends one too. Each poll of a task gets a fresh budget and puts the one before back
 after it (`enter_task`, `leave_task`), and so does each poll of a `block_on` future, nested in a
-task's poll or not (`enter`, `leave` in `Shard::run_loop`). An IO operation spends one first and
+task's poll or not (`enter`, `leave` in `Shard::poll_woken`). An IO operation spends one first and
 gets it back when it answers Pending (`poll_budget`, `refund`): only progress spends. The await of
 a handle whose task already finished takes the output, which cannot be undone, so it is to look at
 the budget first and spend once it took the output, as a receive does: a loop over finished
@@ -3410,7 +3410,7 @@ the handoff threshold (`Builder::on_long_poll`): the notes a runtime with the ho
 around its poll hooks (`compose`, `begin` and `end` in `src/rt/notes.rs`), the slot's task
 (`Slot::note_task` and `Slot::task` in `src/rt/handoff/slot.rs`), the monitor's tick loop and
 `report_long` (`run` in `src/rt/handoff/monitor.rs`), and the runner's polls and calls into the
-runtime (`poll` and `current` in `src/rt/context.rs`, `Shard::block_on` in `src/rt/shard/run.rs`,
+runtime (`poll` and `current` in `src/rt/context.rs`, `Shard::block_on_erased` in `src/rt/shard/run.rs`,
 the order of a task's run in `src/rt/task/raw.rs`). A poll goes out of the shard with a new epoch;
 a task's poll then notes its task in the slot, keeping the one it replaced on the thread's stack,
 and puts that one back at its end, before it comes back in; a `block_on` future's poll notes

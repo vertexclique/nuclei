@@ -43,8 +43,9 @@ impl<T> Work<T>
 where
     T: Ended + call::End,
 {
-    /// The call's end once it came, its error counted for `stats`.
-    #[inline]
+    /// The call's end once it came, its error counted for `stats`. Kept out of line: inlined, its
+    /// size costs a read the page cache answers, which makes no call, registers and spills.
+    #[inline(never)]
     pub(super) fn poll(&mut self, waker: &Waker) -> Poll<T> {
         let end = match self {
             Work::Pool(task) => poll_task(task, waker),
@@ -484,8 +485,8 @@ impl FileIo {
     /// A read at `at` into the spare capacity of the task's buffer in `held`,
     /// after the bytes it holds; the buffer goes with the call. A ring's call
     /// wakes `waker` when it ends, however soon; the pool's job wakes the
-    /// waker it is polled with.
-    #[inline]
+    /// waker it is polled with. Kept out of line for the same reason as [`Work::poll`].
+    #[inline(never)]
     pub(super) fn submit_read_owned(
         &self,
         held: &mut Option<OwnedBuf>,

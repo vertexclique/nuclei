@@ -32,6 +32,7 @@ use super::blocking::Pool;
 use super::context;
 use super::handoff::life::Life;
 use super::sched::Sched;
+use super::shard::run::{ErasedPoll, PollSlot, Root};
 use super::shard::{Shard, Shared};
 use super::task::{self, ScheduleInfo, Task};
 use super::workers::{TEARDOWN_WAIT, Workers};
@@ -188,7 +189,7 @@ impl Runtime {
         if !self.inner.lingers_done() {
             let linger = std::time::Instant::now() + self.inner.io.linger;
             let deadline = deadline.map_or(linger, |d| d.min(linger));
-            let _ = block_on_here(
+            let _ = block_on_unwatched(
                 &self.inner,
                 crate::time::timeout_at(deadline, self.inner.run_lingers()),
             );
@@ -844,51 +845,46 @@ unsafe fn finish_spawn_local(
 fn block_on_with<F: Future>(inner: &Arc<Inner>, future: F) -> F::Output {
     // Declared before `slot` so `future` drops while `inner` is still current.
     let runtime = context::set_runtime(inner);
-    let mut slot = core::pin::pin!(super::shard::run::PollSlot::new(future));
-    let mut poll = slot.as_mut().erased();
+    let mut slot = core::pin::pin!(PollSlot::new(future));
     if inner.shutdown_on_panic {
-        block_on_watched(inner, runtime.previous(), &mut poll);
+        block_on_watched(inner, runtime.previous(), &mut slot.as_mut().erased());
     } else {
-        block_on_here_erased(inner, runtime.previous(), &mut poll);
+        block_on_here(inner, runtime.previous(), &mut slot);
     }
-    // SAFETY: returns only after `poll` returned `true`.
+    // SAFETY: both return only after a poll of `slot` answered `true`.
     unsafe { slot.as_mut().take_output() }
 }
 
 #[cold]
 #[inline(never)]
-fn block_on_watched(
-    inner: &Arc<Inner>,
-    previous: Option<&Arc<Inner>>,
-    poll: &mut super::shard::run::ErasedPoll<'_>,
-) {
+fn block_on_watched(inner: &Arc<Inner>, previous: Option<&Arc<Inner>>, poll: &mut ErasedPoll<'_>) {
     let mut notified = core::pin::pin!(inner.on_panic.notified());
     let mut watched = panic::Watched::new(inner, notified.as_mut(), poll);
-    let mut watched_poll = watched.erased();
-    block_on_here_erased(inner, previous, &mut watched_poll);
+    block_on_here(inner, previous, &mut watched.erased());
 }
 
-fn block_on_here<F: Future>(inner: &Arc<Inner>, future: F) -> F::Output {
+/// [`block_on_with`] without the watch for a task's panic, for the runtime's own calls: few and
+/// off any hot path, so behind a pointer from the first poll on, one copy of what follows for
+/// all of them.
+fn block_on_unwatched<F: Future>(inner: &Arc<Inner>, future: F) -> F::Output {
     let runtime = context::set_runtime(inner);
-    let mut slot = core::pin::pin!(super::shard::run::PollSlot::new(future));
-    let mut poll = slot.as_mut().erased();
-    block_on_here_erased(inner, runtime.previous(), &mut poll);
-    // SAFETY: `block_on_here_erased` returns only after `poll` returned `true`.
+    let mut slot = core::pin::pin!(PollSlot::new(future));
+    block_on_here(inner, runtime.previous(), &mut slot.as_mut().erased());
+    // SAFETY: `block_on_here` returns only after a poll of `slot` answered `true`.
     unsafe { slot.as_mut().take_output() }
 }
 
-fn block_on_here_erased(
-    inner: &Arc<Inner>,
-    previous: Option<&Arc<Inner>>,
-    poll: &mut super::shard::run::ErasedPoll<'_>,
-) {
+/// Runs the future behind `root` to its end on the calling thread, `inner` already the runtime
+/// `spawn` uses and `previous` the one it took the place of: returns once a poll of `root`
+/// answered that it is ready.
+fn block_on_here<R: Root>(inner: &Arc<Inner>, previous: Option<&Arc<Inner>>, root: &mut R) {
     // On the shard this thread runs, the call nests, inside the shard: one of
     // another runtime than the shard serves keeps its timers in wheels of
     // its own and its loop runs under the one the shard serves
     // (`proofs/tla/nested/Nested.tla`, `proofs/tla/clock/OneWheel.tla`).
     if context::current(|current| {
         if let Some(shard) = current {
-            shard.block_on_nested(poll, previous, inner);
+            shard.block_on_nested(&mut root.erase(), previous, inner);
             return true;
         }
         false
@@ -904,7 +900,7 @@ fn block_on_here_erased(
         .map(|seed| super::rng::Reseeded::new(seed, 0));
     #[cfg(port)]
     shard.take_port_back();
-    shard.block_on_then_leave_erased(poll);
+    shard.block_on_root_then_leave(root);
 }
 
 /// Runs `future` to its end on the calling thread, running other tasks of
