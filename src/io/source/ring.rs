@@ -519,7 +519,9 @@ impl RingIo<'_> {
 impl<'a> RingIo<'a> {
     /// What submits operations from this thread; elsewhere the ring's own
     /// thread is kicked to submit what the side wants, and before the
-    /// registration nothing is.
+    /// registration nothing is. Always inlined: it is one look, on the way of
+    /// every operation, which fat LTO else leaves a call.
+    #[inline(always)]
     pub(crate) fn issuer(self, after: &mut After) -> Option<RingIssuer<'a>> {
         match self {
             RingIo::Here { ring, source, file } => Some(RingIssuer { ring, source, file }),
