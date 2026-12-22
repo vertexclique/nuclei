@@ -460,6 +460,7 @@ pub(crate) enum Opcode {
     WritevFixed,
     Pipe,
     Nop128,
+    /// The last opcode named: [`PROBE_OPS`] is one past it, and follows any added after it.
     UringCmd128,
 }
 
