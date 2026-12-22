@@ -454,16 +454,16 @@ G_drop_old:
 end procedure;
 
 (***************************************************************************)
-(* `Runnable::drop` (`RawTask::drop_runnable`): a runnable dropped without *)
-(* being run, by whoever holds it: a runner at the runtime's shutdown (a   *)
-(* shard's queues as it goes, `release_inbox`), or the waker thread whose  *)
-(* push found the shard stopped (`Shared::push_remote`, `drop_stopped`).   *)
-(* `by` names the dropper. It closes the task unless it completed or is    *)
-(* closed already, drops the future it owns, clears SCHEDULED in one       *)
-(* exchange that settles the drop's panic, takes a stored waker and wakes  *)
-(* it, and lets go of its reference. The order is what a handle that       *)
-(* cancelled relies on: it sees the task closed, waits while SCHEDULED or  *)
-(* RUNNING is set, and is woken once the future is gone.                   *)
+(* `Runnable::drop` (`RawSched::drop_runnable`): a runnable dropped        *)
+(* without being run, by whoever holds it: a runner at the runtime's       *)
+(* shutdown (a shard's queues as it goes, `release_inbox`), or the waker   *)
+(* thread whose push found the shard stopped (`Shared::push_remote`,       *)
+(* `drop_stopped`). `by` names the dropper. It closes the task unless it   *)
+(* completed or is closed already, drops the future it owns, clears        *)
+(* SCHEDULED in one exchange that settles the drop's panic, takes a stored *)
+(* waker and wakes it, and lets go of its reference. The order is what a   *)
+(* handle that cancelled relies on: it sees the task closed, waits while   *)
+(* SCHEDULED or RUNNING is set, and is woken once the future is gone.      *)
 (***************************************************************************)
 procedure Unrun(by)
 variables uAwt = FALSE;   \* the word the clearing exchange read showed a stored waker
@@ -580,15 +580,16 @@ R_poll:
 R_branch:
     if ready then goto R_store; else goto R_pend_drop; end if;
 R_store:
-    \* Ready: the word is read (`settle_run`), the future is dropped (its drop may panic:
-    \* caught, held) and its output written where it was. The claim below decides on that
-    \* word, which may be stale by then: a cancel's notify may have taken the waker it showed.
+    \* Ready (`RawTask::finish_ready`): the future is dropped (its drop may panic: caught,
+    \* held) and its output written where it was, then the word is read. The claim below
+    \* decides on that word, which may be stale by then: a cancel's notify may have taken the
+    \* waker it showed.
     touch();
-    seenAwt := awt;
     dropFuture("runner");
     futurePanics();
     output := "stored";
     outDropped := FALSE;
+    seenAwt := awt;
     claimed := FALSE;
     took[self] := 0;
     \* MUTATION release_after_complete: the run lets go of its reference after the

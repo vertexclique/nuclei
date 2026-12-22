@@ -308,7 +308,7 @@ the future's drop (and the terminate hook after it), an output nobody takes, wha
 as it is freed, a hook around the poll, and the shutdown on a task's panic. Each panic is caught
 where it happens. A panic of a hook or of the future's drop is the task's outcome for its handle,
 even one that cancelled: a cancel whose future's drop panicked ends as a completion with that
-panic, closed no more (`RawTask::settle_panicked`), and a completion with a panic keeps it for a
+panic, closed no more (`RawSched::settle_panicked`), and a completion with a panic keeps it for a
 handle that cancelled during the poll; a handle that waited for a closed task's future looks again
 once it is gone. With no handle left, a panic is logged. With `Shutdown`, a runner may drop a
 runnable instead of running it (`drop_runnable`). 22 more configurations: 8 that must pass
