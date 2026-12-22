@@ -58,7 +58,7 @@ impl Wakers {
 impl Drop for Wakers {
     #[inline]
     fn drop(&mut self) {
-        if self.rx.get_mut().is_some() || self.tx.get_mut().is_some() {
+        if self.rx.get_mut().is_some() | self.tx.get_mut().is_some() {
             self.drop_held();
         }
     }

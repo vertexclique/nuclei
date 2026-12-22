@@ -202,6 +202,13 @@ impl AtomicWaker {
         taken
     }
 
+    /// Whether a waker is registered, for the cell's owner.
+    #[inline]
+    pub(crate) fn is_held(&mut self) -> bool {
+        // SAFETY: the cell is borrowed for this look alone.
+        self.waker.with_mut(|slot| unsafe { (*slot).is_some() })
+    }
+
     /// Wakes the registered waker, if any, and clears the cell.
     pub fn wake(&self) {
         if let Some(waker) = self.take() {

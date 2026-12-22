@@ -90,7 +90,7 @@
 
 use core::fmt;
 use core::future::Future;
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
@@ -190,10 +190,41 @@ struct Inner<T> {
     /// Written once by the sender before it raises `VALUE_SENT`; read once by
     /// the receiver after it saw the bit. Ownership: see the module docs.
     value: UnsafeCell<MaybeUninit<T>>,
+    wakers: Wakers,
+}
+
+/// The two halves' wakers. Most channels end with neither held: the drop looks at the two at once
+/// and carries nothing of theirs.
+struct Wakers {
     /// The receiver's task, woken when the state changes in its favour.
-    rx_waker: AtomicWaker,
+    rx: ManuallyDrop<AtomicWaker>,
     /// The sender's task, woken when the receiver closes.
-    tx_waker: AtomicWaker,
+    tx: ManuallyDrop<AtomicWaker>,
+}
+
+impl Wakers {
+    /// Drops what the cells still hold, the receiver's first.
+    #[cold]
+    #[inline(never)]
+    fn drop_held(&mut self) {
+        // SAFETY: the drop is the one caller, and nothing uses the cells after it.
+        drop(unsafe {
+            (
+                ManuallyDrop::take(&mut self.rx),
+                ManuallyDrop::take(&mut self.tx),
+            )
+        });
+    }
+}
+
+impl Drop for Wakers {
+    #[inline]
+    fn drop(&mut self) {
+        // The models see the cells go, whatever they hold.
+        if self.rx.is_held() | self.tx.is_held() || cfg!(all(loom, test)) {
+            self.drop_held();
+        }
+    }
 }
 
 // SAFETY: the cell is accessed by one side at a time (module docs), and a `T`
@@ -208,8 +239,10 @@ impl<T> Inner<T> {
         Self {
             state: AtomicUsize::new(0),
             value: UnsafeCell::new(MaybeUninit::uninit()),
-            rx_waker: AtomicWaker::new(),
-            tx_waker: AtomicWaker::new(),
+            wakers: Wakers {
+                rx: ManuallyDrop::new(AtomicWaker::new()),
+                tx: ManuallyDrop::new(AtomicWaker::new()),
+            },
         }
     }
 
@@ -361,7 +394,7 @@ impl<T> Sender<T> {
             // holds the value written above.
             return Err(unsafe { inner.read_value() });
         }
-        inner.rx_waker.wake();
+        inner.wakers.rx.wake();
         Ok(())
     }
 
@@ -422,7 +455,7 @@ impl<T> Sender<T> {
         if inner.state.load(Ordering::Acquire) & RX_CLOSED != 0 {
             return Poll::Ready(());
         }
-        inner.tx_waker.register(cx.waker());
+        inner.wakers.tx.register(cx.waker());
         // The re-check after the registration is what makes a close that
         // raced the registration visible; see the waker's handshake.
         if inner.state.load(Ordering::Acquire) & RX_CLOSED != 0 {
@@ -443,7 +476,7 @@ impl<T> Drop for Sender<T> {
         let prev = inner.state.fetch_or(TX_DROPPED, Ordering::AcqRel);
         // A receiver that closed polls to an answer without waiting.
         if prev & RX_CLOSED == 0 {
-            inner.rx_waker.wake();
+            inner.wakers.rx.wake();
         }
     }
 }
@@ -539,7 +572,7 @@ impl<T> Receiver<T> {
         };
         // A sender that is gone has nobody to wake.
         if prev & TX_DROPPED == 0 {
-            inner.tx_waker.wake();
+            inner.wakers.tx.wake();
         }
     }
 
@@ -693,7 +726,7 @@ impl<T> Drop for Receiver<T> {
                 // AcqRel: as in `close`.
                 let prev = inner.state.fetch_or(RX_CLOSED, Ordering::AcqRel);
                 if prev & TX_DROPPED == 0 {
-                    inner.tx_waker.wake();
+                    inner.wakers.tx.wake();
                 }
                 prev & VALUE_SENT != 0
             }
@@ -737,7 +770,7 @@ impl<T> Future for Receiver<T> {
             if registered {
                 return Poll::Pending;
             }
-            inner.rx_waker.register(cx.waker());
+            inner.wakers.rx.register(cx.waker());
             registered = true;
             // The re-check after the registration is what makes a send that
             // raced the registration visible; see the waker's handshake.
