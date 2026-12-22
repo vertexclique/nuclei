@@ -86,6 +86,30 @@ struct Entry {
     place: Place,
 }
 
+impl Entry {
+    /// Links the entry in as the first of the list of `slot` on `level`,
+    /// ahead of `head`.
+    #[inline(always)]
+    fn linked(&mut self, level: usize, slot: usize, head: usize) {
+        self.prev = NIL;
+        self.next = head;
+        self.place = Place::Armed {
+            level: level as u8,
+            slot: slot as u8,
+        };
+    }
+
+    /// Puts the unlinked entry, which is at `index`, on the list `free`, its
+    /// key stale; answers the waker it held.
+    #[inline(always)]
+    fn release(&mut self, free: &mut usize, index: usize) -> Option<Waker> {
+        self.place = Place::Free;
+        self.generation = self.generation.wrapping_add(1);
+        self.next = core::mem::replace(free, index);
+        self.waker.take()
+    }
+}
+
 /// One level: the head of each slot's list and which slots hold any.
 struct Level {
     occupied: u64,
@@ -211,19 +235,36 @@ impl Wheel {
         if when <= self.elapsed {
             return Err(waker);
         }
-        let index = self.alloc();
-        let entry = &mut self.entries[index];
+        let index = if self.free == NIL {
+            self.grow()
+        } else {
+            self.free
+        };
+        let (level, slot) = self.place_of(when);
+        let head = self.push_head(level, slot, index);
+        // One view of the entries from here on: their place in memory is read
+        // once.
+        let entries = self.entries.as_mut_slice();
+        if head != NIL {
+            entries[head].prev = index;
+        }
+        let entry = &mut entries[index];
+        self.free = entry.next;
         entry.when = when;
-        entry.waker = Some(waker);
-        self.link(index);
+        // A free entry holds no waker: nothing to drop.
+        debug_assert!(entry.waker.is_none());
+        core::mem::forget(entry.waker.replace(waker));
+        entry.linked(level, slot, head);
+        self.armed += 1;
         Ok(TimerKey {
             index,
-            generation: self.entries[index].generation,
+            generation: entry.generation,
         })
     }
 
     /// Whether the timer of `key` has fired. A stale key reads as fired: its
     /// timer is gone (fired, or removed), so nothing will fire it again.
+    #[inline(always)]
     pub(crate) fn is_fired(&self, key: TimerKey) -> bool {
         self.entry(key).is_none()
     }
@@ -277,13 +318,7 @@ impl Wheel {
     /// answers the waker it held.
     #[inline]
     fn release(&mut self, index: usize) -> Option<Waker> {
-        let entry = &mut self.entries[index];
-        let waker = entry.waker.take();
-        entry.place = Place::Free;
-        entry.generation = entry.generation.wrapping_add(1);
-        entry.next = self.free;
-        self.free = index;
-        waker
+        self.entries[index].release(&mut self.free, index)
     }
 
     /// The earliest time the wheel has work at: a level-0 slot whose timers
@@ -310,11 +345,11 @@ impl Wheel {
                 let next = entry.next;
                 if entry.when <= now {
                     self.armed -= 1;
-                    if let Some(waker) = entry.waker.take() {
+                    // Fired: the entry goes, and its key reads as fired.
+                    let waker = entry.release(&mut self.free, index);
+                    if let Some(waker) = waker {
                         fired.push(waker);
                     }
-                    // Fired: the entry goes, and its key reads as fired.
-                    self.release(index);
                 } else {
                     // Not due yet: placed again, on a lower level (or, for a
                     // deadline beyond the wheel's span, on the top level).
@@ -369,30 +404,32 @@ impl Wheel {
     }
 
     /// Links an entry into the slot its deadline belongs to now.
-    // Always inlined into `insert` and the cascade: a call costs every armed
-    // timer its arguments and its return.
-    #[inline(always)]
     fn link(&mut self, index: usize) {
-        let when = self.entries[index].when;
-        // A deadline beyond the span is placed at the span's edge.
-        let placed = when.min(self.elapsed + SPAN - 1);
-        let level = level_for(self.elapsed, placed);
-        let slot = slot_for(placed, level);
-        let lv = &mut self.levels[level];
-        let head = lv.heads[slot];
-        lv.heads[slot] = index;
-        lv.occupied |= 1 << slot;
+        let (level, slot) = self.place_of(self.entries[index].when);
+        let head = self.push_head(level, slot, index);
         if head != NIL {
             self.entries[head].prev = index;
         }
-        let entry = &mut self.entries[index];
-        entry.prev = NIL;
-        entry.next = head;
-        entry.place = Place::Armed {
-            level: level as u8,
-            slot: slot as u8,
-        };
+        self.entries[index].linked(level, slot, head);
         self.armed += 1;
+    }
+
+    /// The level and the slot a deadline `when` belongs to now.
+    #[inline(always)]
+    fn place_of(&self, when: u64) -> (usize, usize) {
+        // A deadline beyond the span is placed at the span's edge.
+        let placed = when.min(self.elapsed + SPAN - 1);
+        let level = level_for(self.elapsed, placed);
+        (level, slot_for(placed, level))
+    }
+
+    /// Makes the entry `index` the first of its slot's list; answers the one
+    /// before.
+    #[inline(always)]
+    fn push_head(&mut self, level: usize, slot: usize, index: usize) -> usize {
+        let lv = &mut self.levels[level];
+        lv.occupied |= 1 << slot;
+        core::mem::replace(&mut lv.heads[slot], index)
     }
 
     /// Unlinks an armed entry from its slot.
@@ -418,17 +455,7 @@ impl Wheel {
         self.armed -= 1;
     }
 
-    /// A free entry, from the free list or a new one.
-    #[inline]
-    fn alloc(&mut self) -> usize {
-        if self.free != NIL {
-            let index = self.free;
-            self.free = self.entries[index].next;
-            return index;
-        }
-        self.grow()
-    }
-
+    /// A new free entry, the last of the free list.
     #[cold]
     #[inline(never)]
     fn grow(&mut self) -> usize {
@@ -454,6 +481,7 @@ impl Wheel {
     }
 
     /// The entry of a key that is not stale.
+    #[inline(always)]
     fn entry(&self, key: TimerKey) -> Option<&Entry> {
         self.entries
             .get(key.index)
