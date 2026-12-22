@@ -184,7 +184,14 @@ impl AtomicWaker {
     pub fn take(&self) -> Option<Waker> {
         // AcqRel: acquires the slot from the last registration and, when
         // WAKING was raised over a registration, tells it to wake itself.
-        if self.state.fetch_or(WAKING, Ordering::AcqRel) != WAITING {
+        // The exchange raises it over WAITING, the common case, where the
+        // answer of a `fetch_or` would take a loop.
+        if self
+            .state
+            .compare_exchange(WAITING, WAKING, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+            && self.state.fetch_or(WAKING, Ordering::AcqRel) != WAITING
+        {
             return None;
         }
         // SAFETY: WAKING was raised over WAITING, so no registration is in
