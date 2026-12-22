@@ -164,4 +164,58 @@ mod tests {
         assert!(ran.is_err());
         assert_eq!(seen.get(), Some(true));
     }
+
+    /// The same of a future that waited first: the loop's poll ends it as the first one does.
+    #[test]
+    fn a_watched_block_on_drops_a_future_that_waited_inside_the_shard() {
+        /// Pending once, woken as it answers.
+        struct Waits {
+            waited: bool,
+            _seen: Seen,
+        }
+        impl Future for Waits {
+            type Output = ();
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if self.waited {
+                    return Poll::Ready(());
+                }
+                self.waited = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+        let rt = Builder::new()
+            .worker_threads(0)
+            .unhandled_panic(UnhandledPanic::ShutdownRuntime)
+            .build()
+            .unwrap();
+        let seen = Rc::new(Cell::new(None));
+        rt.block_on(Waits {
+            waited: false,
+            _seen: Seen(Rc::clone(&seen)),
+        });
+        assert_eq!(seen.get(), Some(true));
+    }
+
+    /// The same of a call a task's panic ends: the poll that hears of it drops the future.
+    #[test]
+    fn a_watched_block_on_a_task_ends_drops_its_future_inside_the_shard() {
+        let rt = Builder::new()
+            .worker_threads(0)
+            .unhandled_panic(UnhandledPanic::ShutdownRuntime)
+            .build()
+            .unwrap();
+        let seen = Rc::new(Cell::new(None));
+        let held = Seen(Rc::clone(&seen));
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async move {
+                let _held = held;
+                crate::spawn(async { panic!("a task fails") }).detach();
+                core::future::pending::<()>().await
+            });
+        }));
+        assert!(ran.is_err());
+        assert_eq!(seen.get(), Some(true));
+    }
 }
