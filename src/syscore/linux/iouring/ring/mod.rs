@@ -556,8 +556,8 @@ impl Ring {
     }
 
     /// Asks the kernel which opcodes it implements.
-    pub(crate) fn register_probe(&self) -> io::Result<OpcodeSet> {
-        let mut probe = ProbeBuf::default();
+    pub(crate) fn register_probe(&self) -> io::Result<Probed> {
+        let mut probe = Probed::default();
         // SAFETY: `probe` is a probe header followed by room for `PROBE_OPS` entries, as the
         // opcode expects.
         unsafe {
@@ -567,13 +567,7 @@ impl Ring {
                 PROBE_OPS as u32,
             )
         }?;
-        let mut set = OpcodeSet::default();
-        for op in probe.ops.iter().take(usize::from(probe.head.ops_len)) {
-            if op.flags & IO_URING_OP_SUPPORTED != 0 {
-                set.insert(op.op);
-            }
-        }
-        Ok(set)
+        Ok(probe)
     }
 
     /// Registers an empty table of `slots` fixed files: an entry then names a slot

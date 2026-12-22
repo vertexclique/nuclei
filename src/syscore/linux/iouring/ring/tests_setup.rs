@@ -259,14 +259,26 @@ fn probe_reports_every_opcode_the_builders_use() {
 }
 
 #[test]
-fn opcode_set_tracks_raw_opcodes() {
-    let mut set = OpcodeSet::default();
-    assert!(!set.contains(Opcode::Nop));
-    set.insert(Opcode::Nop as u8);
-    set.insert(Opcode::Waitid as u8);
-    set.insert(255);
-    assert!(set.contains(Opcode::Nop) && set.contains(Opcode::Waitid));
+fn a_probe_reads_each_opcode_at_its_number() {
+    let mut set = Probed::default();
+    assert!(!set.contains(Opcode::Nop) && !set.contains(Opcode::UringCmd128));
+    for op in [Opcode::Nop, Opcode::Waitid, Opcode::UringCmd128] {
+        set.ops[op as usize].flags = IO_URING_OP_SUPPORTED;
+        assert!(set.contains(op));
+    }
     assert!(!set.contains(Opcode::Read));
+}
+
+/// The kernel puts each opcode's entry at the opcode's number.
+#[test]
+#[cfg_attr(miri, ignore = "makes an io_uring ring")]
+fn the_probe_reply_is_in_the_order_of_the_opcodes() {
+    let Some(ring) = ring_or_skip() else { return };
+    let set = ring.register_probe().unwrap();
+    assert!(set.head.ops_len > Opcode::Read as u8);
+    for (i, op) in set.ops[..usize::from(set.head.ops_len)].iter().enumerate() {
+        assert_eq!(usize::from(op.op), i);
+    }
 }
 
 #[test]

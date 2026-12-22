@@ -472,35 +472,27 @@ pub(crate) const fn cqe_buffer_id(flags: u32) -> Option<u16> {
     }
 }
 
-/// The opcodes a probe reported as implemented: a bitset over the 256 possible opcodes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OpcodeSet([u64; 4]);
+/// Number of op slots of a probe: one per [`Opcode`]. The kernel answers for no more than it is
+/// asked, so what it implements past the last this crate names is left out.
+pub(crate) const PROBE_OPS: usize = Opcode::UringCmd128 as usize + 1;
 
-impl OpcodeSet {
-    /// Marks the raw opcode `op` as supported.
-    pub(crate) fn insert(&mut self, op: u8) {
-        self.0[usize::from(op) / 64] |= 1 << (op % 64);
-    }
-
-    /// True when the kernel implements `op`.
-    pub(crate) fn contains(&self, op: Opcode) -> bool {
-        let op = op as u8;
-        self.0[usize::from(op) / 64] & (1 << (op % 64)) != 0
-    }
-}
-
-/// Number of op slots a probe reply can carry (the opcode is a `u8`).
-pub(crate) const PROBE_OPS: usize = 256;
-
-/// Probe reply buffer: the fixed head followed by room for every possible op.
+/// The reply to a probe, kept as the kernel wrote it: the fixed head followed by room for every
+/// op, the entry of each at its number. All zero, it says no op is implemented.
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ProbeBuf {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Probed {
     pub head: IoUringProbe,
     pub ops: [IoUringProbeOp; PROBE_OPS],
 }
 
-impl Default for ProbeBuf {
+impl Probed {
+    /// True when the kernel implements `op`.
+    pub(crate) fn contains(&self, op: Opcode) -> bool {
+        self.ops[op as usize].flags & IO_URING_OP_SUPPORTED != 0
+    }
+}
+
+impl Default for Probed {
     fn default() -> Self {
         Self {
             head: IoUringProbe::default(),
