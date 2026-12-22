@@ -751,7 +751,10 @@ The reader takes the side with one fetch-or of busy: free, it takes the read-ahe
 the cache says the call would block) runs the driver's read at once into the read-ahead and
 takes that, or registers its waker. Held, it stores its waker in the contended set and raises
 the waiting bit; if that showed the side free, it takes the side once more, else it sleeps until
-the holder wakes it. Letting go is one compare-and-swap from the word the holder took to zero;
+the holder wakes it. A holder that wants the side only while no flag is up (`Side::with_free`, a
+file's read that the page cache may answer) takes it with one compare-and-swap from zero, and
+leaves a word with a flag up as it is. Letting go is one compare-and-swap from the word the
+holder took to zero;
 when flags came meanwhile it fails, and the holder takes them with one swap, still holding: the
 ready bit, it does the driver's part (and its own step again if it waited); the waiting bit, it
 takes the contended wakers, which it wakes once it has let go. Another thread may leave

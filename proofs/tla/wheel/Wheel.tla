@@ -2,8 +2,9 @@
 (***************************************************************************)
 (* A shard's timing wheel as a data structure (src/time/wheel.rs:          *)
 (* `Wheel::insert`, `Wheel::remove`, `Wheel::advance`, `next_slot`,        *)
-(* `link`, `release`, `level_for`, `slot_for`, `TimerKey`), shrunk to      *)
-(* 2^B slots per level and L levels, one call at a time.                   *)
+(* `place_of`, `push_head`, `Entry::linked`, `link`, `release`,            *)
+(* `level_for`, `slot_for`, `TimerKey`), shrunk to 2^B slots per level and *)
+(* L levels, one call at a time.                                           *)
 (*                                                                          *)
 (* In plain words: a timer goes to the lowest level whose window holds     *)
 (* both the wheel's time and its deadline (a deadline past the span is     *)
@@ -86,7 +87,7 @@ define
     NextSlot ==
         CHOOSE p \in Occupied : SlotTime(p[1], p[2]) = NextTime
             /\ \A q \in Occupied : SlotTime(q[1], q[2]) = NextTime => p[1] <= q[1]
-    \* `link`'s place for a deadline, from the wheel's time: at the span's edge at most.
+    \* `place_of`'s place for a deadline, from the wheel's time: at the span's edge at most.
     Place(d) ==
         LET placed == IF d < elapsed + Span - 1 THEN d ELSE elapsed + Span - 1
             lvl == LevelFor(elapsed, placed)
@@ -117,7 +118,7 @@ Pick:
             if d <= elapsed /\ Mutation # "insert_passed_links" then
                 key[o] := FiredKey;
             else
-                \* `alloc`, then `link`: placed at the span's edge at most.
+                \* An entry taken, then linked (`push_head`): placed at the span's edge at most.
                 dl[x] := d;
                 owner[x] := o;
                 due[o] := d;
