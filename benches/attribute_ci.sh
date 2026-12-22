@@ -29,5 +29,8 @@ for tree in base head; do
     read -r i1 o1 <<<"${refs[0]}"
     read -r i2 o2 <<<"${refs[1]}"
     echo "== $profile $tree $row $backend: $(awk -v a="$i1" -v b="$i2" -v c="$o1" -v d="$o2" 'BEGIN { printf "%.1f", (b - a) / (d - c) }') instructions per operation ($i2 at $o2 operations)"
-    cg_annotate "$root/work/cg.$tree.$n2" | cut -c1-230 | head -n "$lines"
+    # The per-function list of the program's own object, without a reader that leaves early.
+    cg_annotate --threshold=0.02 "$root/work/cg.$tree.$n2" >"$root/work/annotated.$tree"
+    awk -v lines="$lines" '/^-- Function:file summary/ { exit } /^-- File:function summary/ { on = 1 }
+        on && shown < lines { print substr($0, 1, 230); shown++ }' "$root/work/annotated.$tree"
 done
