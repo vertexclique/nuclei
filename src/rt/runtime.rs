@@ -701,10 +701,19 @@ fn spawned_with(hooks: &super::tuning::TaskHooks, id: task::Id) {
 
 /// The task hooks of the runtime set on this thread, looked for only while
 /// some runtime of the process has any.
+#[inline(always)]
 fn context_hooks() -> Option<Arc<super::tuning::TaskHooks>> {
     if !super::tuning::ANY_TASK_HOOKS.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
+    context_hooks_set()
+}
+
+/// [`context_hooks`] once some runtime has hooks: out of line, so a spawn with none carries none
+/// of it.
+#[cold]
+#[inline(never)]
+fn context_hooks_set() -> Option<Arc<super::tuning::TaskHooks>> {
     context::runtime().and_then(|inner| inner.task_hooks.clone())
 }
 
