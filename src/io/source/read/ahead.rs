@@ -173,23 +173,25 @@ impl Ahead {
         shard: Option<&Shard>,
     ) -> usize {
         // One piece, or a first piece that holds the whole read, the usual cases: one look at
-        // its bytes.
+        // its bytes. A piece that holds more than the read apart, so the length copied is the
+        // read's own and is not worked out twice.
         if let Some(piece) = self.first.as_mut() {
             let src = piece.filled();
             let all = src.len();
-            if all >= out.len() || self.rest.is_empty() {
-                let n = all.min(out.len());
-                out[..n].copy_from_slice(&src[..n]);
+            let room = out.len();
+            if all > room {
+                out.copy_from_slice(&src[..room]);
                 if !peek {
-                    if n == all {
-                        if let Some(done) = self.pop_front() {
-                            done.release(after, shard);
-                        }
-                    } else {
-                        piece.consume(n);
-                    }
+                    piece.consume(room);
                 }
-                return n;
+                return room;
+            }
+            if all == room || self.rest.is_empty() {
+                out[..all].copy_from_slice(src);
+                if !peek && let Some(done) = self.pop_front() {
+                    done.release(after, shard);
+                }
+                return all;
             }
         }
         self.copy_pieces(out, peek, after, shard)
