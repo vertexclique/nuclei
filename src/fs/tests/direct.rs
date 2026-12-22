@@ -314,3 +314,23 @@ fn seeded_page(seed: u8) -> Vec<u8> {
 async fn write_once(file: &mut Handle<File>, buf: &[u8]) -> io::Result<usize> {
     poll_fn(|cx| Pin::new(&mut *file).poll_write(cx, buf)).await
 }
+
+/// Its reads go to the device: such a file never asks the page cache for them.
+#[test]
+fn a_file_opened_for_direct_io_never_asks_the_page_cache() {
+    let rt = runtime();
+    let Some(tmp) = direct_dir("cache") else {
+        return;
+    };
+    let path = tmp.file("data");
+    std::fs::write(&path, pattern(4096)).unwrap();
+    let direct = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&path)
+        .unwrap();
+    rt.block_on(async {
+        let direct = Handle::new(direct).unwrap();
+        assert!(!direct.file().unwrap().tries_cache());
+    });
+}

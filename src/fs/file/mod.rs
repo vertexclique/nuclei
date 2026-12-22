@@ -241,6 +241,8 @@ impl FileIo {
             fd,
             state: Side::new(FileState {
                 cursor,
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                cache: cached::Cache::at_first(mode.direct),
                 ..FileState::default()
             }),
             waiters: WakerSet::new(),
@@ -280,17 +282,15 @@ impl FileIo {
     }
 
     /// Whether this file's lent reads may be read from the page cache at
-    /// once, with no job: none on a file opened for direct IO, whose calls
-    /// go to the device, nor for a test that holds the pool to keep a call
-    /// in flight.
+    /// once, with no job, where the state's `cache` says so: not for a test
+    /// that holds the pool to keep a call in flight.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[inline(always)]
     fn reads_cached(&self) -> bool {
         #[cfg(test)]
-        if self.on_pool.load(Ordering::Relaxed) {
-            return false;
-        }
-        !self.direct
+        return !self.on_pool.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        true
     }
 
     /// Whether this file's lent reads try the page cache at once: the kernel
