@@ -60,6 +60,13 @@ impl Header {
         }
     }
 
+    /// Whether the cell holds a waker, for the task's destroy: nothing else reaches the task.
+    #[inline(always)]
+    pub(super) fn keeps_awaiter(&mut self) -> bool {
+        // SAFETY: the caller's exclusive borrow.
+        self.awaiter.with_mut(|cell| unsafe { (*cell).is_some() })
+    }
+
     /// Takes the awaiter out and wakes it, unless it would wake `current`.
     pub(super) fn notify(&self, current: Option<&Waker>) {
         if let Some(waker) = self.take(current) {

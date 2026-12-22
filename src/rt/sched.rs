@@ -108,11 +108,12 @@ impl<const BOUND: bool> Drop for Sched<BOUND> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: each field is dropped once, here, and never used again.
-        // An unbound schedule is made without a home (`Sched::<false>::counted`).
+        // An unbound schedule is made without a home (`Sched::<false>::counted`), a bound one
+        // with it (`Sched::<true>::counted`).
         unsafe {
             ManuallyDrop::drop(&mut self.shard);
             if BOUND {
-                ManuallyDrop::drop(&mut self.home);
+                core::ptr::drop_in_place(self.home.as_mut().unwrap_unchecked());
             }
             ManuallyDrop::drop(&mut self.hooks);
         }
@@ -157,10 +158,9 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
             // SAFETY: a bound task is listed from its spawn until its future is dropped, which
             // happens on its home's thread only.
             unsafe { links.unlink_home() };
-            if let Some(home) = &*self.home {
-                // SAFETY: as above.
-                unsafe { home.task_ended() };
-            }
+            // SAFETY: as above, and a bound schedule is made with its home
+            // (`Sched::<true>::counted`).
+            unsafe { self.home.as_ref().unwrap_unchecked().task_ended() };
         } else if links.is_listed() {
             self.unlist(links);
         }

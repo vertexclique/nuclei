@@ -36,11 +36,12 @@ pub(crate) fn get(id: Id) -> Option<Arc<str>> {
     table().get(&id.0.get())
 }
 
-/// Drops the name of the task `id`, destroyed now.
+/// Drops the name of the task `id`, destroyed now. By reference, so an id is read only while
+/// some task has a name.
 #[inline]
-pub(super) fn forget(id: Id) {
+pub(super) fn forget(id: &Id) {
     if NAMED.load(Ordering::Relaxed) != 0 {
-        forget_named(id);
+        forget_named(*id);
     }
 }
 

@@ -669,6 +669,42 @@ impl<S: Schedule> RawSched<S> {
         }
     }
 
+    /// Drops what a task's memory holds, the schedule and a stored waker, before it is freed:
+    /// either may panic as it goes, and the memory is freed all the same.
+    ///
+    /// # Safety
+    ///
+    /// Nothing refers to the task any more.
+    #[inline(always)]
+    unsafe fn drop_head(head: *mut CellHead<S>) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            // With no waker stored the header has nothing to drop, so the schedule goes alone:
+            // one drop, with no other to run if it panics.
+            if (*head).header.keeps_awaiter() {
+                Self::drop_head_awaited(head);
+            } else if let Some(panic) =
+                caught::catch(|| core::ptr::drop_in_place(&raw mut (*head).schedule))
+            {
+                lost_freeing(panic);
+            }
+        }
+    }
+
+    /// [`drop_head`](Self::drop_head) for a task whose header still stores a waker.
+    ///
+    /// # Safety
+    ///
+    /// As [`drop_head`](Self::drop_head)'s.
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_head_awaited(head: *mut CellHead<S>) {
+        // SAFETY: the caller's contract.
+        if let Some(panic) = caught::catch(|| unsafe { core::ptr::drop_in_place(head) }) {
+            lost_freeing(panic);
+        }
+    }
+
     #[inline(always)]
     pub(crate) unsafe fn destroy_class<const CLASS: usize>(ptr: *const ()) {
         // SAFETY: nothing refers to the task any more; its future and output
@@ -677,12 +713,8 @@ impl<S: Schedule> RawSched<S> {
         unsafe {
             let head = ptr.cast_mut().cast::<CellHead<S>>();
             let header = &(*head).header;
-            super::names::forget(header.id);
-            // What the memory holds (the schedule, a stored waker) may panic
-            // as it goes: the memory is freed all the same.
-            if let Some(panic) = caught::catch(|| core::ptr::drop_in_place(head)) {
-                lost_freeing(panic);
-            }
+            super::names::forget(&header.id);
+            Self::drop_head(head);
             // Read only now, so no register keeps it over the drop: it has no
             // drop of its own, and is there until the memory goes.
             let owner = (*head).header.owner;
@@ -699,11 +731,9 @@ impl<S: Schedule> RawSched<S> {
         unsafe {
             let head = ptr.cast_mut().cast::<CellHead<S>>();
             let header = &(*head).header;
-            super::names::forget(header.id);
+            super::names::forget(&header.id);
             let layout = header.vtable.layout;
-            if let Some(panic) = caught::catch(|| core::ptr::drop_in_place(head)) {
-                lost_freeing(panic);
-            }
+            Self::drop_head(head);
             // SAFETY: allocated with `layout` itself, and nothing uses it now.
             crate::mem::free_uncached(NonNull::new_unchecked(head.cast()), layout);
         }
