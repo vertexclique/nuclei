@@ -131,10 +131,12 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
     fn schedule(&self, runnable: Runnable, info: ScheduleInfo) {
         // `BOUND` decides first, so a wake of either kind carries one push: an unbound task's
         // reads no home, and a bound one's always has its own.
-        let left = match &*self.home {
-            _ if !BOUND => queue_here(&self.shard, runnable, info),
-            Some(home) => queue_home_here(home, runnable, info),
-            None => Some(runnable),
+        let left = if BOUND {
+            // SAFETY: a bound schedule is made with its home (`Sched::<true>::counted`).
+            let home = unsafe { self.home.as_ref().unwrap_unchecked() };
+            queue_home_here(home, runnable, info)
+        } else {
+            queue_here(&self.shard, runnable, info)
         };
         if let Some(runnable) = left {
             self.schedule_elsewhere(runnable);
