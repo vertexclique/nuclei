@@ -285,11 +285,10 @@ impl ShardRing {
             return group.keep_local(back, item);
         };
         match group.take_in_now(back, item) {
-            Some(Some((user_data, charged))) => {
+            Some((user_data, charged)) => {
                 release_charge(&mut ops, user_data, charged);
                 true
             }
-            Some(None) => true,
             None => false,
         }
     }
