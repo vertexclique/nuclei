@@ -551,8 +551,8 @@ where
     spawn_planned(prepare_spawn_with(inner), future)
 }
 
-/// Spawns `future` using an already-prepared [`SpawnPlan`]: the sole
-/// `task::spawn::<F, Sched<false>>` call site for `spawn` / `spawn_with`.
+/// Spawns `future` using an already-prepared [`SpawnPlan`]: the one place
+/// `spawn` / `spawn_with` make a task of a `Sched<false>`.
 #[inline(always)]
 fn spawn_planned<F>(plan: SpawnPlan, future: F) -> Task<F::Output>
 where
@@ -564,7 +564,15 @@ where
         .hooks
         .as_deref()
         .map_or(core::ptr::null(), core::ptr::from_ref);
-    let (runnable, task) = task::spawn(future, Sched::<false>::counted(plan.shard, plan.hooks));
+    // Counted before the task's memory is taken, as a schedule made ahead of it counts: no
+    // allocation comes between the look for a worker and the count that keeps it from going.
+    Sched::<false>::count(&plan.shard);
+    // SAFETY: the future is `Send` and `'static`, and the schedule is any thread's.
+    let (runnable, task) = unsafe {
+        task::spawn_unchecked_with(future, || {
+            Sched::<false>::counted_already(plan.shard, plan.hooks)
+        })
+    };
     // SAFETY: `hooks` (when non-null) is owned by `runnable`'s schedule, as is
     // the shard at `shard`.
     unsafe { finish_spawn(shard, hooks, runnable, task.id()) };

@@ -349,6 +349,25 @@ where
     F: Future,
     S: Schedule,
 {
+    // SAFETY: the caller's contract.
+    unsafe { spawn_unchecked_with(future, || schedule) }
+}
+
+/// [`spawn_unchecked`] with the schedule that `schedule` makes, which must not
+/// panic: made once the task's memory is there, so it is written in place.
+///
+/// # Safety
+///
+/// As [`spawn_unchecked`]'s.
+#[inline(always)]
+pub(crate) unsafe fn spawn_unchecked_with<F, S>(
+    future: F,
+    schedule: impl FnOnce() -> S,
+) -> (Runnable, Task<F::Output>)
+where
+    F: Future,
+    S: Schedule,
+{
     let ptr = RawTask::<F, S>::allocate(future, schedule);
     // SAFETY: a new task holds the runnable's reference and the handle's flag.
     unsafe { (Runnable::from_raw(ptr), Task::from_raw(ptr)) }

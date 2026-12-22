@@ -1338,8 +1338,10 @@ where
 
     /// Allocates a task, scheduled, with its handle and its `Runnable`; its
     /// memory comes from the thread's cache of task blocks (see `memory`).
+    /// `schedule` makes the task's schedule once the memory is there, so it is
+    /// written in place and not copied from the stack.
     #[inline(always)]
-    pub(super) fn allocate(future: F, schedule: S) -> NonNull<()> {
+    pub(super) fn allocate(future: F, schedule: impl FnOnce() -> S) -> NonNull<()> {
         let (ptr, owner) = crate::mem::alloc(Layout::new::<Cell<F, S>>());
         let ptr = ptr.cast::<Cell<F, S>>();
         // SAFETY: fresh memory of the cell's layout, written once here.
@@ -1347,7 +1349,7 @@ where
             ptr.as_ptr().write(Cell {
                 head: CellHead {
                     header: Header::new(&Self::VTABLE, owner),
-                    schedule,
+                    schedule: schedule(),
                 },
                 core: UnsafeCell::new(Core {
                     future: ManuallyDrop::new(future),

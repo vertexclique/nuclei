@@ -52,6 +52,17 @@ impl<const BOUND: bool> Sched<BOUND> {
         if kind != Kind::Uncounted {
             shard.load.fetch_add(1, Ordering::Relaxed);
         }
+        Self::made(shard, home, hooks, kind)
+    }
+
+    /// [`new`](Self::new) without the count: for a task counted already.
+    #[inline(always)]
+    fn made(
+        shard: Arc<Shared>,
+        home: Option<Arc<Home>>,
+        hooks: Option<Arc<super::tuning::TaskHooks>>,
+        kind: Kind,
+    ) -> Self {
         Self {
             shard: ManuallyDrop::new(shard),
             home: ManuallyDrop::new(home),
@@ -90,11 +101,30 @@ impl Sched<false> {
         shard: Arc<Shared>,
         hooks: Option<Arc<super::tuning::TaskHooks>>,
     ) -> Self {
+        Self::count(&shard);
+        Self::counted_already(shard, hooks)
+    }
+
+    /// Counts a task about to be made on `shard` in its live tasks: what
+    /// [`counted`](Self::counted) does first, for a spawn that takes the task's memory next and
+    /// builds the schedule in it ([`counted_already`](Self::counted_already)).
+    #[inline(always)]
+    pub(crate) fn count(shard: &Shared) {
+        shard.load.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The schedule [`counted`](Self::counted) makes, of a task [`count`](Self::count)ed
+    /// already.
+    #[inline(always)]
+    pub(crate) fn counted_already(
+        shard: Arc<Shared>,
+        hooks: Option<Arc<super::tuning::TaskHooks>>,
+    ) -> Self {
         let kind = match &hooks {
             Some(hooks) if hooks.visiting.is_some() => Kind::Visitor,
             _ => Kind::Counted,
         };
-        Self::new(shard, None, hooks, kind)
+        Self::made(shard, None, hooks, kind)
     }
 
     /// The schedule of a task of the runtime's own on `shard`: left out of
