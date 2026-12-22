@@ -240,8 +240,11 @@ impl Pool {
         let (first, low) = (from / WORD, from % WORD);
         // The hint's word twice: its bits from the hint on, then, after the
         // others, its bits before it.
+        let mut next = first;
         for step in 0..=words {
-            let w = (first + step) % words;
+            // Wrapped by a compare: a division a word costs more than its look.
+            let w = next;
+            next = if w + 1 == words { 0 } else { w + 1 };
             let mut bits = self.index[w].load(Ordering::SeqCst);
             if step == 0 {
                 bits &= !0u64 << low;
