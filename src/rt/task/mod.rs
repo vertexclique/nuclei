@@ -92,7 +92,8 @@ impl ScheduleInfo {
 ///
 /// # Safety
 ///
-/// `schedule` is called with `self` borrowed from the task's own memory.
+/// `schedule` is called with `self` borrowed from the memory of `runnable`'s
+/// own task, which an implementation may rely on to find `self` again.
 /// Once it has handed the runnable to a place another thread takes it from,
 /// that thread may run the task to its end and free it, `self` included: an
 /// implementation then must not touch `self` again unless it took a

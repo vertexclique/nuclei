@@ -879,11 +879,18 @@ impl Shard {
     pub(crate) fn push_local_from(&self, runnable: Runnable, info: ScheduleInfo, in_task: bool) {
         if self.tuning.lifo && !info.woken_while_running && in_task {
             if let Some(previous) = self.lifo.replace(Some(runnable)) {
-                self.queue.borrow_mut().push_back(previous);
+                self.push_queue(previous);
             }
         } else {
-            self.queue.borrow_mut().push_back(runnable);
+            self.push_queue(runnable);
         }
+    }
+
+    /// Puts `runnable` at the end of the local queue: out of line and the push's last call, so a
+    /// push into the LIFO slot keeps no register for it.
+    #[inline(never)]
+    fn push_queue(&self, runnable: Runnable) {
+        self.queue.borrow_mut().push_back(runnable);
     }
 
     /// [`push_local_from`](Self::push_local_from) when it puts `runnable` in an empty LIFO slot and

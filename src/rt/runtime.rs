@@ -657,8 +657,7 @@ unsafe fn finish_spawn(
         return finish_hooked(hooks, runnable, id);
     }
     // As its schedule would, without the turn through the task's table.
-    if let Some(runnable) = super::sched::queue_here_addr(shard, runnable, ScheduleInfo::new(false))
-    {
+    if let Some(runnable) = super::sched::queue_here(shard, runnable, ScheduleInfo::new(false)) {
         runnable.schedule();
     }
 }

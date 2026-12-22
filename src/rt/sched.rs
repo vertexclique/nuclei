@@ -10,7 +10,7 @@ use super::context::{self, Bracketed};
 use super::handoff::home::Home;
 use super::shard::{IoOp, ListOp, Shared};
 use super::task::list::Links;
-use super::task::{Runnable, Schedule, ScheduleInfo};
+use super::task::{RawSched, Runnable, Schedule, ScheduleInfo};
 use crate::sync::internal::Ordering;
 
 /// The schedule of a task placed on a shard. `BOUND`: the task is bound to its home's thread,
@@ -130,17 +130,16 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
 
     #[inline(always)]
     fn schedule(&self, runnable: Runnable, info: ScheduleInfo) {
-        // `BOUND` decides first, so a wake of either kind carries one push: an unbound task's
-        // reads no home, and a bound one's always has its own.
-        let left = if BOUND {
-            // SAFETY: a bound schedule is made with its home (`Sched::<true>::counted`).
-            let home = unsafe { self.home.as_ref().unwrap_unchecked() };
-            queue_home_here(home, runnable, info)
-        } else {
-            queue_here(&self.shard, runnable, info)
-        };
-        if let Some(runnable) = left {
-            self.schedule_elsewhere(runnable);
+        // Each way out is a call in tail position, and one off the shard is handed the task alone,
+        // so a wake into the LIFO slot keeps no register but the task's.
+        match context::unbracketed(context::local()) {
+            Ok(Some(current)) if self.runs_on(current) => {
+                current.push_local_from(runnable, info, context::in_task());
+            }
+            // SAFETY: `self` is the schedule of the runnable's task.
+            Ok(_) => unsafe { Self::schedule_elsewhere(runnable) },
+            // SAFETY: as above.
+            Err(Bracketed) => unsafe { Self::schedule_bracketed(runnable, info) },
         }
     }
 
@@ -248,27 +247,12 @@ fn after_poll_hooked(hooks: &super::tuning::TaskHooks, id: super::task::Id) -> O
     panic
 }
 
-/// Queues `runnable`, of a task of `shard` that is not bound to a thread, on
-/// that shard if this thread runs it (the common case, a task woken or
-/// spawned on its own shard's thread): what [`Sched::schedule`] does then.
-/// Hands it back otherwise.
+/// Queues `runnable`, of a task that is not bound to a thread, on its shard, whose `Shared` is at
+/// `shard` (kept live by `runnable`'s schedule), if this thread runs it (the common case, a task
+/// spawned on its own shard's thread): what [`Sched::schedule`] does then. Hands it back
+/// otherwise.
 #[inline(always)]
-pub(crate) fn queue_here(
-    shard: &Arc<Shared>,
-    runnable: Runnable,
-    info: ScheduleInfo,
-) -> Option<Runnable> {
-    queue_here_addr(Arc::as_ptr(shard) as usize, runnable, info)
-}
-
-/// [`queue_here`] when the caller already holds the `Shared` address (kept live
-/// by `runnable`'s schedule).
-#[inline(always)]
-pub(crate) fn queue_here_addr(
-    shard: usize,
-    runnable: Runnable,
-    info: ScheduleInfo,
-) -> Option<Runnable> {
+pub(crate) fn queue_here(shard: usize, runnable: Runnable, info: ScheduleInfo) -> Option<Runnable> {
     match context::unbracketed(context::local()) {
         Ok(current) => queue_on(current, shard, runnable, info),
         Err(Bracketed) => queue_here_bracketed(shard, runnable, info),
@@ -313,6 +297,12 @@ fn queue_on(
     }
 }
 
+/// Whether `home` is that of this thread, which runs `current`, or `current`'s own.
+#[inline(always)]
+fn is_home_of(current: &super::shard::Shard, home: &Home) -> bool {
+    context::is_home(home) || current.owns_home(home)
+}
+
 /// Queues `runnable`, of a task bound to `home`, on the shard this thread
 /// runs if the thread is the home's (or runs the shard whose own home it
 /// is): what [`Sched::schedule`] does then, for a task woken or spawned on
@@ -350,7 +340,7 @@ fn queue_home_on(
     info: ScheduleInfo,
 ) -> Option<Runnable> {
     match current {
-        Some(current) if context::is_home(home) || current.owns_home(home) => {
+        Some(current) if is_home_of(current, home) => {
             current.push_local_from(runnable, info, context::in_task());
             None
         }
@@ -447,17 +437,62 @@ impl<const BOUND: bool> Sched<BOUND> {
         }
     }
 
+    /// Whether a task woken on this thread, which runs `current`, is queued there: an unbound
+    /// one's shard is `current`, and a bound one's home is this thread's or `current`'s own.
+    /// `BOUND` decides first, so a wake of either kind carries one push: an unbound task's reads
+    /// no home, and a bound one's always has its own.
+    #[inline(always)]
+    fn runs_on(&self, current: &super::shard::Shard) -> bool {
+        if BOUND {
+            // SAFETY: a bound schedule is made with its home (`Sched::<true>::counted`).
+            let home = unsafe { self.home.as_ref().unwrap_unchecked() };
+            is_home_of(current, home)
+        } else {
+            current.shared_addr() == Arc::as_ptr(&self.shard) as usize
+        }
+    }
+
+    /// [`Schedule::schedule`] from a task's code on a shard the monitor watches.
+    ///
+    /// # Safety
+    ///
+    /// The schedule of `runnable`'s task is a `Self`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn schedule_bracketed(runnable: Runnable, info: ScheduleInfo) {
+        // SAFETY: the caller's contract; the runnable keeps the task until it is queued, and
+        // nothing of the schedule is read after.
+        let this = unsafe { RawSched::<Self>::schedule_of(&runnable) };
+        let left = if BOUND {
+            // SAFETY: as in `runs_on`.
+            let home = unsafe { this.home.as_ref().unwrap_unchecked() };
+            queue_home_here_bracketed(home, runnable, info)
+        } else {
+            queue_here_bracketed(Arc::as_ptr(&this.shard) as usize, runnable, info)
+        };
+        if let Some(runnable) = left {
+            // SAFETY: the caller's contract.
+            unsafe { Self::schedule_elsewhere(runnable) };
+        }
+    }
+
     /// [`Schedule::schedule`] for a task woken anywhere but on its own
     /// shard's thread, or its home's for a bound one.
+    ///
+    /// # Safety
+    ///
+    /// The schedule of `runnable`'s task is a `Self`.
     #[inline(never)]
-    fn schedule_elsewhere(&self, runnable: Runnable) {
+    unsafe fn schedule_elsewhere(runnable: Runnable) {
         // Once pushed, the shard may run the task to its end and free it,
         // this schedule with it: the waker keeps it until the push and the
         // wake are done.
         let keep = runnable.waker();
-        match &*self.home {
+        // SAFETY: the caller's contract; the waker keeps the task meanwhile.
+        let this = unsafe { RawSched::<Self>::schedule_of(&runnable) };
+        match &*this.home {
             Some(home) if BOUND => home.push(runnable),
-            _ => self.shard.push_remote(runnable),
+            _ => this.shard.push_remote(runnable),
         }
         drop(keep);
     }

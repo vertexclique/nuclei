@@ -326,6 +326,18 @@ impl<S: Schedule> RawSched<S> {
         unsafe { &*ptr.cast::<CellHead<S>>() }
     }
 
+    /// The schedule of `runnable`'s task, which the runnable (or another reference) keeps for as
+    /// long as the caller uses it.
+    ///
+    /// # Safety
+    ///
+    /// The task's schedule type is `S`, and a reference keeps the task for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn schedule_of<'a>(runnable: &Runnable) -> &'a S {
+        // SAFETY: the caller's contract.
+        unsafe { &Self::head(runnable.ptr.as_ptr()).schedule }
+    }
+
     #[inline(always)]
     pub(crate) unsafe fn wake(ptr: *const ()) {
         // SAFETY: a waker refers to a live task, and this one's reference is
