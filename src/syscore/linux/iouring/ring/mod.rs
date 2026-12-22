@@ -459,10 +459,11 @@ impl Ring {
     #[inline(always)]
     pub(crate) fn submit_or_look(&mut self, must_enter: bool) -> io::Result<bool> {
         self.sq.publish();
-        if self.sq.ready() == 0 && !must_enter && !self.look_needs_enter() {
+        let queued = self.sq.ready();
+        if queued == 0 && !must_enter && !self.look_needs_enter() {
             return Ok(false);
         }
-        self.enter(0, None, true).map(|_| true)
+        self.enter_published(queued, 0, None, true).map(|_| true)
     }
 
     /// Whether the kernel flags task work for this ring to run (`IORING_SQ_TASKRUN`).
@@ -497,6 +498,18 @@ impl Ring {
     ) -> io::Result<u32> {
         self.sq.publish();
         let queued = self.sq.ready();
+        self.enter_published(queued, min_complete, timeout, getevents)
+    }
+
+    /// [`enter`](Self::enter) once the entries queued, `queued` of them, are published.
+    #[inline(always)]
+    fn enter_published(
+        &mut self,
+        queued: u32,
+        min_complete: u32,
+        timeout: Option<Duration>,
+        getevents: bool,
+    ) -> io::Result<u32> {
         let mut flags = if getevents { IORING_ENTER_GETEVENTS } else { 0 };
         if self.flags & IORING_SETUP_SQPOLL != 0 {
             if self.sq.sqpoll_needs_wakeup() {
