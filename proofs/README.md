@@ -3086,7 +3086,7 @@ elsewhere, which nothing does today. `tla/handoff/Retarget.tla` checks the waker
 the mover sets the target and looks at the flag, both sequentially consistent (1 that must pass,
 1 mutation with relaxed accesses that loses the wake, 1 witness of a wake that went to the old
 shard). `tla/handoff/SignalReuse.tla` checks the waker a shard's `block_on` keeps for the next one
-(`Shard::signal`, `keep_signal`, `block_on` and `finish_on_own` in `src/rt/shard/run.rs`;
+(`Shard::signal`, `keep_signal`, `block_on_erased` and `finish_on_own` in `src/rt/shard/run.rs`;
 `Signal::reset` in `src/rt/shard/signal.rs`): a call reuses the kept signal only if nothing else
 holds a clone of its waker (`Arc::strong_count == 1`) and its target never moved, and a call whose
 shard was taken during it keeps its signal out of the lost shard's cell. 5 configurations: 1 that
