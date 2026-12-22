@@ -96,12 +96,13 @@ impl<'a> ErasedPoll<'a> {
     }
 }
 
-/// Pinned stack storage pairing a `Future` with its `MaybeUninit` output slot,
-/// so [`Shard::block_on`] and `runtime::block_on` cross into non-generic code
-/// with no allocation and no vtable.
+/// Pinned stack storage pairing a `Future` with the slot of its output, so
+/// [`Shard::block_on`] and `runtime::block_on` cross into non-generic code
+/// with no allocation and no vtable. An output nobody took (the call unwound
+/// past it) is dropped with the slot.
 pub(crate) struct PollSlot<F: Future> {
     future: F,
-    output: core::mem::MaybeUninit<F::Output>,
+    output: Option<F::Output>,
 }
 
 impl<F: Future> PollSlot<F> {
@@ -109,7 +110,7 @@ impl<F: Future> PollSlot<F> {
     pub(crate) fn new(future: F) -> Self {
         Self {
             future,
-            output: core::mem::MaybeUninit::uninit(),
+            output: None,
         }
     }
 
@@ -123,7 +124,7 @@ impl<F: Future> PollSlot<F> {
             let future = unsafe { Pin::new_unchecked(&mut slot.future) };
             match future.poll(cx) {
                 Poll::Ready(value) => {
-                    slot.output.write(value);
+                    slot.output = Some(value);
                     true
                 }
                 Poll::Pending => false,
@@ -136,20 +137,20 @@ impl<F: Future> PollSlot<F> {
         unsafe { ErasedPoll::from_raw(core::ptr::from_mut(ptr).cast(), poll_slot::<F>) }
     }
 
-    /// Reads the completed output written when [`ErasedPoll::poll`] returned
+    /// Takes the completed output, written when [`ErasedPoll::poll`] returned
     /// `true`.
     ///
     /// # Safety
     ///
-    /// The [`ErasedPoll`] created from `self` must have returned `true`
-    /// exactly once, initializing `output`.
+    /// The [`ErasedPoll`] created from `self` must have returned `true`, and
+    /// the output not been taken since.
     #[inline(always)]
     pub(crate) unsafe fn take_output(self: Pin<&mut Self>) -> F::Output {
         // SAFETY: `future` is untouched and dropped in place when `PollSlot`
         // drops; `output` is taken out once.
         let slot = unsafe { self.get_unchecked_mut() };
-        // SAFETY: caller's contract.
-        unsafe { slot.output.assume_init_read() }
+        // SAFETY: the caller's contract: the poll that returned `true` wrote it.
+        unsafe { slot.output.take().unwrap_unchecked() }
     }
 }
 

@@ -557,3 +557,26 @@ fn a_park_that_backs_out_again_and_again_still_looks_at_the_driver() {
         "the driver was never looked at while the park kept backing out"
     );
 }
+
+/// Counts its drops.
+struct Counted(std::rc::Rc<core::cell::Cell<usize>>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// An output its `block_on` never took (the call unwound past it) is dropped with the slot.
+#[test]
+fn a_slot_drops_the_output_nobody_took() {
+    let drops = std::rc::Rc::new(core::cell::Cell::new(0));
+    {
+        let output = Counted(std::rc::Rc::clone(&drops));
+        let mut slot = core::pin::pin!(super::run::PollSlot::new(core::future::ready(output)));
+        let mut cx = core::task::Context::from_waker(Waker::noop());
+        assert!(slot.as_mut().erased().poll(&mut cx));
+        assert_eq!(drops.get(), 0);
+    }
+    assert_eq!(drops.get(), 1);
+}
