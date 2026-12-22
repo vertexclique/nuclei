@@ -535,21 +535,21 @@ impl<S> Side<S> {
     /// ran, and the caller polls as any other does. A release that found work left gives the
     /// side back still held, for the caller to finish with [`Held::finish_poll`].
     #[inline(always)]
-    pub(crate) fn poll_owner<R>(
+    pub(crate) fn poll_owner<R, H: Hooks<S>>(
         &self,
         after: &mut After,
-        hooks: &impl Hooks<S>,
+        hooks: impl Fn() -> H,
         step: impl FnOnce(&mut S, &mut After) -> Poll<R>,
     ) -> OwnerPoll<'_, S, R> {
         let Some(mut held) = self.try_biased() else {
             return OwnerPoll::Refused;
         };
-        hooks.taken(held.get(), after);
+        hooks().taken(held.get(), after);
         let out = step(held.get(), after);
-        hooks.releasing(held.get());
+        hooks().releasing(held.get());
         if !self.release_biased() {
             core::mem::forget(held);
-            hooks.released(false, after);
+            hooks().released(false, after);
             return OwnerPoll::Done(out);
         }
         // Work was left: the side is held through the word now, and done as a holder of the
@@ -562,24 +562,25 @@ impl<S> Side<S> {
     /// owner: the biased take, `f`, and the biased release, with none of the hooks of letting go
     /// on the way that finds nothing left, so `f` changes nothing they publish. `None` when a
     /// foreign thread came and the biased take was refused, with `f` not run. Work others left
-    /// as `f` ran is done as a holder of the word does it.
+    /// as `f` ran is done as a holder of the word does it. `hooks` as
+    /// [`poll_owner`](Self::poll_owner) takes them.
     #[cfg(unix)]
     #[inline(always)]
-    pub(crate) fn with_owner<R>(
+    pub(crate) fn with_owner<R, H: Hooks<S>>(
         &self,
         after: &mut After,
-        hooks: &impl Hooks<S>,
+        hooks: impl Fn() -> H,
         f: impl FnOnce(&mut S) -> R,
     ) -> Option<R> {
         let mut held = self.try_biased()?;
-        hooks.taken(held.get(), after);
+        hooks().taken(held.get(), after);
         let out = f(held.get());
         if !self.release_biased() {
             core::mem::forget(held);
             return Some(out);
         }
         held.bits = (held.bits & !(BIASED | EXPECT)) | u32::from(BUSY);
-        held.release(after, hooks);
+        held.release(after, &hooks());
         Some(out)
     }
 
