@@ -40,21 +40,23 @@ enum Kind {
 }
 
 impl<const BOUND: bool> Sched<BOUND> {
-    /// The schedule of a task of `shard`, bound to `home` if it is not
-    /// `Send`, counted in the shard's live tasks (and the home's) from now
-    /// on.
-    pub(crate) fn counted(
+    /// What every constructor ends in; `home` is `Some` for `BOUND` only, as the two `counted`
+    /// and `uncounted` give it.
+    #[inline(always)]
+    fn new(
         shard: Arc<Shared>,
         home: Option<Arc<Home>>,
         hooks: Option<Arc<super::tuning::TaskHooks>>,
+        kind: Kind,
     ) -> Self {
-        debug_assert_eq!(home.is_some(), BOUND);
-        shard.load.fetch_add(1, Ordering::Relaxed);
+        if kind != Kind::Uncounted {
+            shard.load.fetch_add(1, Ordering::Relaxed);
+        }
         Self {
             shard: ManuallyDrop::new(shard),
             home: ManuallyDrop::new(home),
             hooks: ManuallyDrop::new(hooks),
-            kind: Kind::Counted,
+            kind,
         }
     }
 
@@ -67,25 +69,38 @@ impl<const BOUND: bool> Sched<BOUND> {
     }
 }
 
+impl Sched<true> {
+    /// The schedule of a task bound to `home` on `shard`, counted in the
+    /// shard's live tasks (and the home's) from now on.
+    pub(crate) fn counted(
+        shard: Arc<Shared>,
+        home: Arc<Home>,
+        hooks: Option<Arc<super::tuning::TaskHooks>>,
+    ) -> Self {
+        Self::new(shard, Some(home), hooks, Kind::Counted)
+    }
+}
+
 impl Sched<false> {
+    /// The schedule of a task of `shard` that is bound to no thread, counted
+    /// in the shard's live tasks from now on: a visitor's if its `hooks` name
+    /// the runtime it visits for.
+    #[inline(always)]
+    pub(crate) fn counted(
+        shard: Arc<Shared>,
+        hooks: Option<Arc<super::tuning::TaskHooks>>,
+    ) -> Self {
+        let kind = match &hooks {
+            Some(hooks) if hooks.visiting.is_some() => Kind::Visitor,
+            _ => Kind::Counted,
+        };
+        Self::new(shard, None, hooks, kind)
+    }
+
     /// The schedule of a task of the runtime's own on `shard`: left out of
     /// the shard's count, it keeps no worker from draining, and has no hooks.
     pub(crate) fn uncounted(shard: Arc<Shared>) -> Self {
-        Self {
-            shard: ManuallyDrop::new(shard),
-            home: ManuallyDrop::new(None),
-            hooks: ManuallyDrop::new(None),
-            kind: Kind::Uncounted,
-        }
-    }
-
-    /// The schedule of a visitor on `shard`, counted as [`counted`](Sched::counted), whose
-    /// `hooks` name the runtime it visits for.
-    pub(crate) fn visitor(shard: Arc<Shared>, hooks: Arc<super::tuning::TaskHooks>) -> Self {
-        debug_assert!(hooks.visiting.is_some());
-        let mut sched = Self::counted(shard, None, Some(hooks));
-        sched.kind = Kind::Visitor;
-        sched
+        Self::new(shard, None, None, Kind::Uncounted)
     }
 }
 
@@ -93,7 +108,7 @@ impl<const BOUND: bool> Drop for Sched<BOUND> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: each field is dropped once, here, and never used again.
-        // An unbound schedule (`!BOUND`) never holds a home.
+        // An unbound schedule is made without a home (`Sched::<false>::counted`).
         unsafe {
             ManuallyDrop::drop(&mut self.shard);
             if BOUND {
@@ -114,9 +129,12 @@ unsafe impl<const BOUND: bool> Schedule for Sched<BOUND> {
 
     #[inline(always)]
     fn schedule(&self, runnable: Runnable, info: ScheduleInfo) {
+        // `BOUND` decides first, so a wake of either kind carries one push: an unbound task's
+        // reads no home, and a bound one's always has its own.
         let left = match &*self.home {
-            None => queue_here(&self.shard, runnable, info),
+            _ if !BOUND => queue_here(&self.shard, runnable, info),
             Some(home) => queue_home_here(home, runnable, info),
+            None => Some(runnable),
         };
         if let Some(runnable) = left {
             self.schedule_elsewhere(runnable);
@@ -425,8 +443,8 @@ impl<const BOUND: bool> Sched<BOUND> {
         // wake are done.
         let keep = runnable.waker();
         match &*self.home {
-            Some(home) => home.push(runnable),
-            None => self.shard.push_remote(runnable),
+            Some(home) if BOUND => home.push(runnable),
+            _ => self.shard.push_remote(runnable),
         }
         drop(keep);
     }

@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use super::header::Header;
@@ -284,16 +284,19 @@ unsafe fn set_detached_slow(ptr: *const (), mut state: usize, out: *mut ()) -> b
 
 /// Non-generic closed-task branch of [`Task::poll_raw`].
 ///
-/// Returns `Some(Poll::Pending)` while the future is still running or the coop
-/// budget refused, `Some(Poll::Ready(()))` when the task closed without an
-/// output, or `None` when a drop panic cleared `CLOSED` and turned the task
-/// into a completion (with the freshly loaded state word).
+/// Returns `Ok(Poll::Pending)` while the future is still running or the coop
+/// budget refused, `Ok(Poll::Ready(()))` when the task closed without an
+/// output, or `Err` with the freshly loaded state word when a drop panic
+/// cleared `CLOSED` and turned the task into a completion.
+///
+/// Takes the waker, not the poll's `Context`: the caller then still knows the
+/// waker it polls with, and calls through no pointer to register it.
 #[cold]
 #[inline(never)]
 unsafe fn poll_closed_erased(
     header: &Header,
     mut state: usize,
-    cx: &mut Context<'_>,
+    waker: &Waker,
     charged: bool,
 ) -> Result<Poll<()>, usize> {
     loop {
@@ -301,7 +304,7 @@ unsafe fn poll_closed_erased(
         // it to be dropped, then look again, as a cancel whose drop
         // panicked ends as a completion with the panic.
         if state & (SCHEDULED | RUNNING) != 0 {
-            header.register(cx.waker());
+            header.register(waker);
             state = header.state.load(Ordering::Acquire);
             if state & (SCHEDULED | RUNNING) != 0 {
                 return Ok(Poll::Pending);
@@ -311,10 +314,10 @@ unsafe fn poll_closed_erased(
             }
             continue;
         }
-        if !charged && !crate::coop::spend(cx.waker()) {
+        if !charged && !crate::coop::spend(waker) {
             return Ok(Poll::Pending);
         }
-        header.notify(Some(cx.waker()));
+        header.notify(Some(waker));
         return Ok(Poll::Ready(()));
     }
 }
@@ -383,7 +386,7 @@ impl<T> Task<T> {
         loop {
             if state & CLOSED != 0 {
                 // SAFETY: the handle holds `TASK`.
-                match unsafe { poll_closed_erased(header, state, cx, charged) } {
+                match unsafe { poll_closed_erased(header, state, cx.waker(), charged) } {
                     Ok(Poll::Pending) => return Poll::Pending,
                     Ok(Poll::Ready(())) => return Poll::Ready(None),
                     Err(actual) => {
