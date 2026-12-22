@@ -11,8 +11,10 @@
 (* `has_posted_ops`; src/rt/shard/timers.rs: `fire_timers`;                *)
 (* src/rt/shard/ring/keeper.rs: `apply_mailbox`), and the arrivals a ring's *)
 (* thread leaves for the holder of a source's read side                    *)
-(* (src/io/source/ring.rs: `Source::ring_arrival`; src/io/source/hooks.rs: *)
-(* the deferred ARRIVALS).                                                 *)
+(* (src/io/source/ring.rs: `Source::ring_arrival`, and                     *)
+(* `Source::ring_chunk`, which takes a stream's bytes under the owner's    *)
+(* hold while the queue is empty and goes that way otherwise;              *)
+(* src/io/source/hooks.rs: the deferred ARRIVALS).                         *)
 (*                                                                          *)
 (* Who acts. Producers push items. A push claims the queue's next cell,    *)
 (* writes its item there, and only then counts it. One consumer at a time *)
@@ -184,7 +186,7 @@ R_look:                                                                      \* 
                 queuedFirst := TRUE;                                         \* (record) a queued one goes first
                 call TakeAll();                                              \* taken in, in order
             end if;                                                          \* the queue is done
-R_direct:                                                                    \* `take_arrival`
+R_direct:                                                                    \* `take_arrival` (`take_chunk`)
             taken := Append(taken, [p |-> RingT, i |-> j]);                  \* this arrival, after them
             goto R_release;                                                  \* then the side is let go
         or                                                                   \* the side not taken (held, or a fence that failed):

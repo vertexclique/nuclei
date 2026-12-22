@@ -978,7 +978,7 @@ impl Source {
     /// [`settle`](Self::settle) for a step that left something, or one of a marked call
     /// (`After::enter`) that left more than a waker, whose call ends first.
     #[inline(never)]
-    fn settle_rest(self: &Arc<Self>, mut after: After) {
+    pub(crate) fn settle_rest(self: &Arc<Self>, mut after: After) {
         if after.marked() {
             context::unmark_call();
         }

@@ -2937,7 +2937,9 @@ threads post a shard (`Shared::post_io`, `post_timer`, `drain_io_ops`, `drain_ti
 `Shard::apply_io_ops` and `has_posted_ops` in `src/rt/shard.rs`, `fire_timers` in
 `src/rt/shard/timers.rs`, `apply_mailbox` in `src/rt/shard/ring/keeper.rs`), and the arrivals a
 ring's thread queues for the holder of a source's read side (`Source::ring_arrival` in
-`src/io/source/ring.rs`, the deferred ARRIVALS in `src/io/source/hooks.rs`). A push claims the queue's next cell, writes its
+`src/io/source/ring.rs`, and `Source::ring_chunk`, which takes a stream's bytes under the owner's
+hold while the queue is empty and goes that way otherwise; the deferred ARRIVALS in
+`src/io/source/hooks.rs`). A push claims the queue's next cell, writes its
 item there, and only then counts it; a consumer reads the count once, pops at most that many,
 stops at a cell still being written, and takes off the count what it popped; a count of zero
 skips the queue. In the arrivals' use the ring's thread alone pushes: holding the side, it takes

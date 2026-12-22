@@ -507,6 +507,21 @@ impl Wakers {
         self.first.is_none()
     }
 
+    /// Whether more than one task waits.
+    #[cfg(ring)]
+    #[inline(always)]
+    pub(crate) fn many(&self) -> bool {
+        !self.rest.is_empty()
+    }
+
+    /// Takes the waker of the task that waited first, the only one unless
+    /// [`many`](Self::many) do.
+    #[cfg(ring)]
+    #[inline(always)]
+    pub(crate) fn take_first(&mut self) -> Option<Waker> {
+        self.first.take()
+    }
+
     /// How many tasks wait.
     #[cfg(any(readiness, test))]
     pub(crate) fn len(&self) -> usize {

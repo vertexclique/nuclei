@@ -472,13 +472,6 @@ impl RingChunk {
 }
 
 impl RingChunk {
-    /// What the chunk counted against its receive's cap when it was handed out.
-    pub(crate) fn charged(&self, group: &RecvGroup) -> usize {
-        group.charge(self.len)
-    }
-}
-
-impl RingChunk {
     fn item(&self) -> Back {
         Back {
             bid: self.bid,

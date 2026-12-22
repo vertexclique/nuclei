@@ -142,7 +142,15 @@ impl Ahead {
     pub(super) fn push(&mut self, piece: Piece, after: &mut After) {
         if piece.filled().is_empty() {
             piece.release(after, None);
-        } else if self.first.is_none() {
+        } else {
+            self.push_held(piece);
+        }
+    }
+
+    /// [`push`](Self::push) of a piece that holds some.
+    #[inline(always)]
+    pub(super) fn push_held(&mut self, piece: Piece) {
+        if self.first.is_none() {
             self.first = Some(piece);
         } else {
             self.rest.push_back(piece);
