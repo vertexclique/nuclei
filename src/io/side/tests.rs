@@ -168,3 +168,26 @@ fn work_left_for_a_holder_that_panics_is_done_by_the_next() {
         "the work left for the holder that panicked was lost"
     );
 }
+
+/// A hold of a free side (`Side::with_free`) does the work others left as it ran, and does not
+/// run on a side that is held or has a flag in its word, which it leaves as it was.
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn a_free_side_s_hold_does_the_work_left_and_passes_a_held_side_over() {
+    let mut side = Side::new(Done::default());
+    // SAFETY: `Side::new` makes a side held through its word alone, here and below.
+    let ran = unsafe {
+        side.with_free(&Records, |_| {
+            assert!(side.with_free(&Records, |_| ()).is_none(), "held twice");
+            let mut other = After::default();
+            side.defer(0b100, &mut other, &Records);
+        })
+    };
+    assert!(ran.is_some());
+    assert_eq!(side.words(), (0, 0), "the side was left held");
+    assert_eq!(side.get_mut().deferred, 0b100, "the work left was lost");
+    side.state.fetch_or(WAITING, Ordering::SeqCst);
+    // SAFETY: as above.
+    assert!(unsafe { side.with_free(&Records, |_| ()) }.is_none());
+    assert_eq!(side.words(), (WAITING, 0));
+}

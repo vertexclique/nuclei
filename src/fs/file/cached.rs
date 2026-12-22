@@ -6,6 +6,7 @@
 //! after that tries the cache again once that job's bytes were taken (the
 //! job's read brought what follows into the cache as it read ahead).
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::buf::owned::OwnedBuf;
@@ -49,13 +50,31 @@ pub(super) enum Now {
 /// has the bytes now.
 #[inline]
 pub(super) fn read(fd: Raw, buf: &mut OwnedBuf, at: u64, cache: &mut Cache) -> Now {
-    if *cache != Cache::Try || !CALL.load(Ordering::Relaxed) || buf.vectored_mut().is_some() {
+    if buf.vectored_mut().is_some() {
+        return Now::Job;
+    }
+    let now = read_spare(fd, buf.spare_capacity_mut(), at, cache);
+    if let Now::Read(n) = now {
+        // SAFETY: the kernel wrote the first `n` bytes of the spare capacity.
+        unsafe { buf.add_len(n) };
+    }
+    now
+}
+
+/// [`read`] into `spare`, a buffer's room.
+#[inline(always)]
+pub(super) fn read_spare(
+    fd: Raw,
+    spare: &mut [MaybeUninit<u8>],
+    at: u64,
+    cache: &mut Cache,
+) -> Now {
+    if *cache != Cache::Try || !CALL.load(Ordering::Relaxed) {
         return Now::Job;
     }
     let Ok(offset) = i64::try_from(at) else {
         return Now::Job;
     };
-    let spare = buf.spare_capacity_mut();
     #[cfg(test)]
     crate::io::sys::file_calls::note(fd, (b'r', spare.len(), at));
     let iov = libc::iovec {
@@ -79,12 +98,7 @@ pub(super) fn read(fd: Raw, buf: &mut OwnedBuf, at: u64, cache: &mut Cache) -> N
         )
     };
     match res {
-        Ok(n) => {
-            // SAFETY: the kernel wrote the first `n` bytes of the spare
-            // capacity.
-            unsafe { buf.add_len(n) };
-            Now::Read(n)
-        }
+        Ok(n) => Now::Read(n),
         Err(err) => match err.raw_os_error() {
             Some(libc::EAGAIN) => {
                 *cache = Cache::Cold;

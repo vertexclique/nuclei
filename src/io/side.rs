@@ -583,6 +583,46 @@ impl<S> Side<S> {
         Some(out)
     }
 
+    /// A free side's hold for `f`, for a side every hold of which goes through the word: one
+    /// compare-and-swap from zero takes it and one back to zero lets it go, with none of the
+    /// hooks of letting go on the way that finds nothing left, so `f` publishes itself what it
+    /// changes of what they publish. `None` when the side is held, or flags wait in its word:
+    /// `f` did not run, and the word is as it was. Work others left as `f` ran is done as any
+    /// holder of the word does it.
+    ///
+    /// # Safety
+    ///
+    /// Every hold of this side goes through its word: it was made shared ([`Side::new`]), not
+    /// for an owner that holds it without the word.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[inline(always)]
+    pub(crate) unsafe fn with_free<R>(
+        &self,
+        hooks: &impl Hooks<S>,
+        f: impl FnOnce(&mut S) -> R,
+    ) -> Option<R> {
+        debug_assert!(self.shared.load(Ordering::Relaxed));
+        // The orders of `take_word` and of `Held::release_word`.
+        self.state
+            .compare_exchange(0, BUSY, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        let mut held = Held {
+            side: self,
+            bits: u32::from(BUSY),
+        };
+        let out = f(held.get());
+        if self
+            .state
+            .compare_exchange(BUSY, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            core::mem::forget(held);
+        } else {
+            held.release_left(hooks);
+        }
+        Some(out)
+    }
+
     /// Whether the side went to shared mode.
     #[cfg(test)]
     pub(crate) fn is_shared(&self) -> bool {
@@ -911,6 +951,17 @@ impl<S> Held<'_, S> {
         while let Err(again) = self.release_or_again(after, hooks) {
             self = again;
         }
+    }
+
+    /// [`release`](Self::release) of a hold others left work for, out of line, and what comes
+    /// after it.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cold]
+    #[inline(never)]
+    fn release_left(self, hooks: &impl Hooks<S>) {
+        let mut after = After::default();
+        self.release(&mut after, hooks);
+        after.run();
     }
 
     /// Lets go of the side, first doing what others left for its holder; `Err` gives the side

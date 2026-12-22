@@ -111,6 +111,7 @@ use futures_io::{AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite};
 
 use crate::buf::owned::{IoBuf, IoBufMut, OwnedBuf};
 use crate::buf::vectored::{self, IoVecBuf, IoVecBufMut};
+use crate::fs::file::ReadNow;
 use crate::io::Handle;
 use crate::io::source::Kind;
 
@@ -155,17 +156,23 @@ impl Handle<StdFile> {
     /// it was. `buf` is any [`IoBufMut`]: a `Vec<u8>`, an
     /// [`AlignedBuf`](crate::io::AlignedBuf) for a file opened for direct IO,
     /// or a type of the caller's.
-    pub async fn read_owned<B>(&self, buf: B) -> (io::Result<usize>, B)
+    pub async fn read_owned<B>(&self, mut buf: B) -> (io::Result<usize>, B)
     where
         B: IoBufMut,
     {
         if !self.is_regular() {
             return self.source().read_owned(buf).await;
         }
-        match self.file() {
-            Ok(file) => file.read_owned(buf).await,
-            Err(err) => (Err(err), buf),
-        }
+        let file = match self.file() {
+            Ok(file) => file,
+            Err(err) => return (Err(err), buf),
+        };
+        let tried = match file.read_now(&mut buf) {
+            ReadNow::Read(n) => return (Ok(n), buf),
+            ReadNow::Tried => true,
+            ReadNow::Not => false,
+        };
+        file.read_owned(buf, tried).await
     }
 
     /// Writes all of `buf` at the cursor (at the end, for a file opened to

@@ -93,6 +93,7 @@ pub(crate) use self::durable::sync_on;
 pub(crate) use self::durable::{Lost, SyncKind, sync_file};
 #[cfg(test)]
 pub(crate) use self::many::MANY_AT_ONCE;
+pub(crate) use self::owned::ReadNow;
 pub(crate) use self::space::range_end;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::work::bounce as bounce_for_test;
@@ -334,6 +335,7 @@ impl FileIo {
     }
 
     /// The file's generation now.
+    #[inline(always)]
     fn generation(&self) -> u64 {
         // Acquire: pairs with the Release of a positional write's end, so a
         // read made after it sees what it wrote.
