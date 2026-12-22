@@ -23,6 +23,18 @@ async fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
     core::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *f).poll(cx))).await
 }
 
+/// A sleep of `duration` that its first poll armed in the wheel. A thread
+/// held up for longer than `duration` between a sleep's making and that poll
+/// finds it due at once, with nothing armed: such a sleep is made again.
+async fn armed_sleep(duration: Duration) -> super::Sleep {
+    loop {
+        let mut made = sleep(duration);
+        if poll_once(&mut made).await.is_pending() {
+            return made;
+        }
+    }
+}
+
 #[test]
 fn a_dropped_sleep_leaves_nothing_armed() {
     let shard = shard();
@@ -445,10 +457,11 @@ fn a_refused_poll_of_a_due_sleep_answers_ready_at_the_next_poll() {
             "and the timer stayed done"
         );
 
-        // Fired in the wheel: the same.
-        let mut armed = sleep(Duration::from_millis(1));
-        assert!(poll_once(&mut armed).await.is_pending());
-        sleep(Duration::from_millis(5)).await;
+        // Fired in the wheel: the same. The wait is armed in the wheel too,
+        // so that it ends on the turn of the loop that fired both, and not at
+        // its first poll with the wheel where it was.
+        let mut armed = armed_sleep(Duration::from_millis(1)).await;
+        armed_sleep(Duration::from_millis(5)).await.await;
         let refused = core::future::poll_fn(|cx| {
             Poll::Ready(with_budget_spent(|| Pin::new(&mut armed).poll(cx)))
         })
