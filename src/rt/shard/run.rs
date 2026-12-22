@@ -67,11 +67,13 @@ pub(crate) enum Worked {
 pub(crate) struct ErasedPoll<'a> {
     data: *mut (),
     poll: unsafe fn(*mut (), &mut Context<'_>) -> bool,
+    end: unsafe fn(*mut ()),
     _borrow: core::marker::PhantomData<&'a mut ()>,
 }
 
 impl<'a> ErasedPoll<'a> {
-    /// Builds an [`ErasedPoll`] from a raw state pointer and poll function.
+    /// Builds an [`ErasedPoll`] from a raw state pointer and poll function,
+    /// for a state that owns no future: [`end`](Self::end) does nothing.
     ///
     /// # Safety
     ///
@@ -81,9 +83,11 @@ impl<'a> ErasedPoll<'a> {
         data: *mut (),
         poll: unsafe fn(*mut (), &mut Context<'_>) -> bool,
     ) -> Self {
+        unsafe fn owns_nothing(_: *mut ()) {}
         Self {
             data,
             poll,
+            end: owns_nothing,
             _borrow: core::marker::PhantomData,
         }
     }
@@ -93,6 +97,17 @@ impl<'a> ErasedPoll<'a> {
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {
         // SAFETY: `self.data` is valid for `'a` and matches `self.poll`.
         unsafe { (self.poll)(self.data, cx) }
+    }
+
+    /// Drops the underlying future where it stands, ahead of the slot that
+    /// holds it: for a caller that owes its future a drop inside a poll.
+    ///
+    /// # Safety
+    ///
+    /// The future is polled no more, through this or any other way to it.
+    pub(crate) unsafe fn end(&mut self) {
+        // SAFETY: `self.data` is valid for `'a` and matches `self.end`.
+        unsafe { (self.end)(self.data) }
     }
 }
 
@@ -132,6 +147,7 @@ impl Root for ErasedPoll<'_> {
         ErasedPoll {
             data: self.data,
             poll: self.poll,
+            end: self.end,
             _borrow: core::marker::PhantomData,
         }
     }
@@ -139,10 +155,12 @@ impl Root for ErasedPoll<'_> {
 
 /// Pinned stack storage pairing a `Future` with the slot of its output, so
 /// [`Shard::block_on`] and `runtime::block_on` cross into non-generic code
-/// with no allocation and no vtable. An output nobody took (the call unwound
-/// past it) is dropped with the slot.
+/// with no allocation and no vtable. The future is dropped with the slot,
+/// or ahead of it by [`ErasedPoll::end`]; an output nobody took (the call
+/// unwound past it) is dropped with the slot.
 pub(crate) struct PollSlot<F: Future> {
-    future: F,
+    /// There until [`ErasedPoll::end`], which no poll follows.
+    future: Option<F>,
     output: Option<F::Output>,
 }
 
@@ -150,7 +168,7 @@ impl<F: Future> PollSlot<F> {
     #[inline(always)]
     pub(crate) fn new(future: F) -> Self {
         Self {
-            future,
+            future: Some(future),
             output: None,
         }
     }
@@ -159,10 +177,12 @@ impl<F: Future> PollSlot<F> {
     #[inline(always)]
     pub(crate) fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
         // SAFETY: `future` is structurally pinned: it is never moved out of
-        // the slot, and `output` is no part of it.
+        // the slot, only dropped in place, and `output` is no part of it.
         let slot = unsafe { self.get_unchecked_mut() };
-        // SAFETY: as above.
-        let future = unsafe { Pin::new_unchecked(&mut slot.future) };
+        debug_assert!(slot.future.is_some());
+        // SAFETY: pinned as above; and the future is there: only
+        // `ErasedPoll::end` drops it early, whose caller polls it no more.
+        let future = unsafe { Pin::new_unchecked(slot.future.as_mut().unwrap_unchecked()) };
         match future.poll(cx) {
             Poll::Ready(value) => {
                 slot.output = Some(value);
@@ -179,11 +199,20 @@ impl<F: Future> PollSlot<F> {
             // the lifetime of `ErasedPoll`.
             unsafe { Pin::new_unchecked(&mut *data.cast::<PollSlot<F>>()) }.poll(cx)
         }
+        unsafe fn end_slot<F: Future>(data: *mut ()) {
+            // SAFETY: as in `poll_slot`; the assignment drops the future in
+            // place, which a pinned value allows.
+            unsafe { (*data.cast::<PollSlot<F>>()).future = None };
+        }
         // SAFETY: we never move `future` out of `self`; `PollSlot` stays
         // pinned for the borrow's lifetime.
         let ptr = unsafe { self.get_unchecked_mut() };
-        // SAFETY: `ptr` stays valid for `'_` and matches `poll_slot::<F>`.
-        unsafe { ErasedPoll::from_raw(core::ptr::from_mut(ptr).cast(), poll_slot::<F>) }
+        ErasedPoll {
+            data: core::ptr::from_mut(ptr).cast(),
+            poll: poll_slot::<F>,
+            end: end_slot::<F>,
+            _borrow: core::marker::PhantomData,
+        }
     }
 
     /// Takes the completed output, written when a poll of the slot answered
@@ -196,8 +225,8 @@ impl<F: Future> PollSlot<F> {
     /// since.
     #[inline(always)]
     pub(crate) unsafe fn take_output(self: Pin<&mut Self>) -> F::Output {
-        // SAFETY: `future` is untouched and dropped in place with the slot;
-        // `output` is no part of it.
+        // SAFETY: the future, if still there, is untouched and dropped in
+        // place with the slot; `output` is no part of it.
         let slot = unsafe { self.get_unchecked_mut() };
         // SAFETY: the caller's contract: the poll that answered `true` wrote it.
         unsafe { slot.output.take().unwrap_unchecked() }

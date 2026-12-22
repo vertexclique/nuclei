@@ -580,3 +580,24 @@ fn a_slot_drops_the_output_nobody_took() {
     }
     assert_eq!(drops.get(), 1);
 }
+
+/// A slot ended through its pointer drops its future there, once, and nothing more as it goes.
+#[test]
+fn an_ended_slot_drops_its_future_ahead_of_itself() {
+    let drops = std::rc::Rc::new(core::cell::Cell::new(0));
+    {
+        let held = Counted(std::rc::Rc::clone(&drops));
+        let mut slot = core::pin::pin!(super::run::PollSlot::new(async move {
+            let _held = held;
+            core::future::pending::<()>().await;
+        }));
+        let mut cx = core::task::Context::from_waker(Waker::noop());
+        let mut erased = slot.as_mut().erased();
+        assert!(!erased.poll(&mut cx));
+        assert_eq!(drops.get(), 0);
+        // SAFETY: nothing polls the future again.
+        unsafe { erased.end() };
+        assert_eq!(drops.get(), 1);
+    }
+    assert_eq!(drops.get(), 1);
+}
