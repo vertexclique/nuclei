@@ -4,7 +4,7 @@
 (* while the worker's thread may fail to start (src/rt/workers.rs:         *)
 (* `Workers::start_one`, `spawn_thread`, `place`; src/rt/shard.rs:         *)
 (* `Shared::stop`; src/rt/shard/going.rs: `Drop for Shard`; src/rt/       *)
-(* runtime.rs: `spawn_with`, `spawn_here`).                                *)
+(* runtime.rs: `prepare_spawn_with`, `prepare_unworked`).                  *)
 (*                                                                          *)
 (* Who acts. The starter, which makes the worker's shard, asks the system  *)
 (* for its thread and publishes the shard in its slot, where placement     *)
@@ -68,7 +68,7 @@ P_after:                                                                     \* 
     end if;                                                                  \* done
 end process;                                                                 \* end of the starter
 
-\* The spawner (`spawn_with`: `Workers::place`, then the shard, or `spawn_here`).
+\* The spawner (`prepare_spawn_with`: `Workers::place`, then the shard, or `prepare_unworked`).
 fair process spawner = "S"                                                   \* weakly fair: it spawns
 begin                                                                        \* its one step:
 S_place:                                                                     \* placement, the push, the answer

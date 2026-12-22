@@ -255,3 +255,31 @@ fn a_visitors_future_is_dropped_with_its_own_runtime_current() {
     }));
     assert_eq!(rx.recv_timeout(LIMIT).unwrap(), x_id);
 }
+
+/// A spawn on a runtime whose workers take no more tasks looks for a worker once: it leaves the
+/// thread's random numbers where one `Workers::place` does.
+#[test]
+fn a_spawn_no_worker_takes_looks_for_one_once() {
+    use crate::rt::rng::{Reseeded, RngSeed, random_below};
+
+    let rt = runtime(3);
+    for worker in 0..3 {
+        rt.inner.workers.get(worker).unwrap().drain();
+    }
+    let _entered = rt.enter();
+    // This thread's shard runs before the draws are counted.
+    crate::block_on(async {});
+    let next_after = |look: &dyn Fn()| {
+        let _seeded = Reseeded::new(RngSeed::from_bytes(b"one look"), 0);
+        look();
+        random_below(usize::MAX)
+    };
+    let untouched = next_after(&|| ());
+    let one_look = next_after(&|| {
+        let inner = &rt.inner;
+        assert!(inner.workers.place(inner.id, inner.local_margin).is_none());
+    });
+    assert_ne!(one_look, untouched);
+    assert_eq!(next_after(&|| crate::spawn(async {}).detach()), one_look);
+    assert_eq!(next_after(&|| rt.spawn(async {}).detach()), one_look);
+}

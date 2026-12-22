@@ -1032,8 +1032,7 @@ mod tests {
                 gift.set(take(&monitor, &Weak::new(), place, 0, &mut watch, word));
             }),
         };
-        let sched =
-            crate::rt::sched::Sched::<false>::counted(Arc::clone(&shard.shared), None, None);
+        let sched = crate::rt::sched::Sched::<false>::counted(Arc::clone(&shard.shared), None);
         // SAFETY: the future is polled and dropped on this thread only, and the test outlives it.
         let (runnable, task) = unsafe { crate::rt::task::spawn_unchecked(probe, sched) };
         task.detach();

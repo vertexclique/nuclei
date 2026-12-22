@@ -208,7 +208,7 @@ fn a_home_is_served_while_the_inbox_stays_full() {
         let (runnable, task) = unsafe {
             crate::rt::task::spawn_unchecked(
                 async {},
-                Sched::<false>::counted(Arc::clone(&shard.shared), None, None),
+                Sched::<false>::counted(Arc::clone(&shard.shared), None),
             )
         };
         shard.shared.push_remote(runnable);
@@ -222,7 +222,7 @@ fn a_home_is_served_while_the_inbox_stays_full() {
         let (runnable, task) = unsafe {
             crate::rt::task::spawn_unchecked(
                 async move { ran.store(true, Ordering::SeqCst) },
-                Sched::<true>::counted(Arc::clone(&shard.shared), Some(Arc::clone(&home)), None),
+                Sched::<true>::counted(Arc::clone(&shard.shared), Arc::clone(&home), None),
             )
         };
         // SAFETY: this thread is the home's, and the new task is on no list.
