@@ -70,7 +70,7 @@ const THROUGH_STD: u64 = u64::MAX - 1;
 /// [`nanos`] of `Instant::now()` gives, read without std's arithmetic where
 /// std's instants are the clock's readings (Linux, Android), and through it
 /// elsewhere.
-#[inline]
+#[inline(always)]
 pub(crate) fn system_nanos() -> u64 {
     let origin = READING.load(Ordering::Relaxed);
     if origin < THROUGH_STD
