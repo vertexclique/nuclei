@@ -634,15 +634,19 @@ fn the_owners_poll_runs_its_step_once_without_touching_the_word() {
     assert!(side.owned_by(OWNER.who) && !side.owned_by(OWNER.who + 2));
     let mut after = After::default();
     let done = matches!(
-        side.poll_owner(&mut after, &OWNER, |st, _| {
-            assert_eq!(side.words().0, 0, "the word was taken");
-            assert!(
-                !side.owned_by(OWNER.who),
-                "the owner's own hold is not another owner's take"
-            );
-            st.steps += 1;
-            Poll::Ready(())
-        }),
+        side.poll_owner(
+            &mut after,
+            || OWNER,
+            |st, _| {
+                assert_eq!(side.words().0, 0, "the word was taken");
+                assert!(
+                    !side.owned_by(OWNER.who),
+                    "the owner's own hold is not another owner's take"
+                );
+                st.steps += 1;
+                Poll::Ready(())
+            }
+        ),
         OwnerPoll::Done(Poll::Ready(()))
     );
     after.run();
@@ -670,7 +674,7 @@ fn the_owners_poll_is_refused_once_a_foreign_thread_came() {
     );
     let mut after = After::default();
     let refused = matches!(
-        side.poll_owner(&mut after, &OWNER, step),
+        side.poll_owner(&mut after, || OWNER, step),
         OwnerPoll::Refused
     );
     after.run();
@@ -703,7 +707,7 @@ fn work_left_during_the_owners_poll_is_finished_with_the_step_again() {
         Poll::Pending
     };
     let mut after = After::default();
-    let polled = match side.poll_owner(&mut after, &OWNER, |st, after| step(st, after)) {
+    let polled = match side.poll_owner(&mut after, || OWNER, |st, after| step(st, after)) {
         OwnerPoll::Left(held, out) => held.finish_poll(out, &mut after, &OWNER, &mut step),
         OwnerPoll::Done(_) => panic!("the foreign thread's work was not seen"),
         OwnerPoll::Refused => panic!("the owner's poll was refused"),

@@ -31,7 +31,6 @@ use std::sync::Arc;
 
 use super::counted::LazyCounted;
 
-use crate::syscore::linux::iouring::ops::NOT_AN_OP;
 use crate::syscore::linux::iouring::ring::Ring;
 use crate::syscore::linux::iouring::ring::buf_ring::{self, BufMem, BufRing};
 
@@ -84,8 +83,9 @@ struct Fill {
 }
 
 /// What a chunk taken in leaves to count off the receive it went to: that receive's user data
-/// and the bytes the chunk counted against it, or none for a chunk that counted against none.
-pub(crate) type Charge = Option<(u64, usize)>;
+/// and the bytes the chunk counted against it. The user data of a chunk that counted against none
+/// (`NOT_AN_OP`) names no operation, so counting it off finds nothing.
+pub(crate) type Charge = (u64, usize);
 
 /// What a chunk puts on the return queue: its buffer, the receive it counted against and its bytes.
 #[derive(Clone, Copy)]
@@ -343,10 +343,8 @@ impl RecvGroup {
     pub(crate) fn take_back(&mut self, mut release: impl FnMut(u64, usize)) {
         let mut any = false;
         let mut take = |group: &mut Self, item| {
-            let (charge, readded) = group.take_in(item);
-            if let Some((user_data, charged)) = charge {
-                release(user_data, charged);
-            }
+            let ((user_data, charged), readded) = group.take_in(item);
+            release(user_data, charged);
             any |= readded;
         };
         while let Some(item) = self.local.pop() {
@@ -390,7 +388,7 @@ impl RecvGroup {
     #[inline(always)]
     fn take_in(&mut self, item: Back) -> (Charge, bool) {
         let Back { bid, owner, len } = item;
-        let charge = (owner != NOT_AN_OP).then(|| (owner, self.charge(len)));
+        let charge = (owner, self.charge(len));
         #[cfg(test)]
         {
             self.out -= len as usize;
@@ -470,13 +468,6 @@ impl RingChunk {
 
     pub(crate) fn len(&self) -> usize {
         (self.end - self.start) as usize
-    }
-}
-
-impl RingChunk {
-    /// What the chunk counted against its receive's cap when it was handed out.
-    pub(crate) fn charged(&self, group: &RecvGroup) -> usize {
-        group.charge(self.len)
     }
 }
 

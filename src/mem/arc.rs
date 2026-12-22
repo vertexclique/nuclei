@@ -35,8 +35,10 @@ unsafe impl<T: Send + Sync> Sync for BlockArc<T> {}
 impl<T> Unpin for BlockArc<T> {}
 
 impl<T> BlockArc<T> {
-    /// `value`, shared, with one handle.
-    pub(crate) fn new(value: T) -> Self {
+    /// What `value` makes, shared, with one handle: made once the block is there, so it is written
+    /// in place and not copied from the stack.
+    #[inline]
+    pub(crate) fn new_with(value: impl FnOnce() -> T) -> Self {
         let (ptr, owner) = super::alloc(Layout::new::<Block<T>>());
         let ptr = ptr.cast::<Block<T>>();
         // SAFETY: fresh memory of the block's layout, written once here.
@@ -44,7 +46,7 @@ impl<T> BlockArc<T> {
             ptr.as_ptr().write(Block {
                 count: AtomicUsize::new(1),
                 owner,
-                value,
+                value: value(),
             });
         }
         Self {
@@ -82,18 +84,29 @@ impl<T> Deref for BlockArc<T> {
 }
 
 impl<T> Drop for BlockArc<T> {
+    #[inline]
     fn drop(&mut self) {
         // Release: this handle's uses come before the last one's drop.
-        if self.block().count.fetch_sub(1, Ordering::Release) != 1 {
-            return;
+        if self.block().count.fetch_sub(1, Ordering::Release) == 1 {
+            self.drop_last();
         }
+    }
+}
+
+impl<T> BlockArc<T> {
+    /// The last handle's drop: the value's, then the block's.
+    #[inline(never)]
+    fn drop_last(&mut self) {
         // Acquire: every other handle's uses come before the value's drop.
         fence(Ordering::Acquire);
-        let owner = self.block().owner;
         // SAFETY: the last handle: nothing reaches the block now. The value
-        // is dropped in place, then its memory goes back where it came from.
+        // is dropped in place, then its memory goes back where it came from:
+        // the owner, which has no drop, is read only then, so no register
+        // keeps it over the value's.
         unsafe {
-            core::ptr::drop_in_place(self.ptr.as_ptr());
+            let block = self.ptr.as_ptr();
+            core::ptr::drop_in_place(&raw mut (*block).value);
+            let owner = (*block).owner;
             super::free(self.ptr.cast(), Layout::new::<Block<T>>(), owner);
         }
     }
@@ -116,7 +129,7 @@ mod tests {
     #[test]
     fn the_value_is_dropped_once_with_its_last_handle() {
         let drops = Counter::new(0);
-        let a = BlockArc::new(Counted(&drops));
+        let a = BlockArc::new_with(|| Counted(&drops));
         let b = a.clone();
         drop(a);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -126,7 +139,7 @@ mod tests {
 
     #[test]
     fn handles_on_two_threads_share_one_value() {
-        let a = BlockArc::new(Counter::new(0));
+        let a = BlockArc::new_with(|| Counter::new(0));
         let b = a.clone();
         std::thread::spawn(move || {
             b.fetch_add(1, Ordering::SeqCst);
@@ -141,10 +154,10 @@ mod tests {
     #[test]
     fn a_block_dropped_last_elsewhere_comes_back_to_its_thread() {
         std::thread::spawn(|| {
-            let a = BlockArc::new([0u64; 16]);
+            let a = BlockArc::new_with(|| [0u64; 16]);
             let addr = core::ptr::from_ref(&*a) as usize;
             std::thread::spawn(move || drop(a)).join().unwrap();
-            let b = BlockArc::new([1u64; 16]);
+            let b = BlockArc::new_with(|| [1u64; 16]);
             assert_eq!(core::ptr::from_ref(&*b) as usize, addr);
         })
         .join()

@@ -293,6 +293,54 @@ fn a_detach_racing_the_completion_drops_the_output_once() {
     );
 }
 
+/// Detaching on one thread while a task whose output needs no drop completes
+/// on another, which is one exchange on the word it read: the exchange and
+/// the detach never both free the task, and one of them does.
+#[test]
+fn a_detach_racing_a_plain_completion_frees_the_task_once() {
+    model(
+        "a_detach_racing_a_plain_completion_frees_the_task_once",
+        22,
+        || {
+            let scheds = Count::new();
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let (runnable, task) = spawn(async { 7u8 }, Sched::new(&queue, &scheds));
+            let detacher = thread::spawn(move || task.detach());
+            runnable.run();
+            detacher.join().unwrap();
+            assert!(pop(&queue).is_none(), "a finished task is not run again");
+            assert_eq!(scheds.get(), 1, "the memory went once");
+        },
+    );
+}
+
+/// An abort handle cancels on one thread, then is dropped, while a task
+/// whose output needs no drop completes on another and its handle awaits:
+/// the handle gets the output or sees the task cancelled, and the memory
+/// goes once, after the last of the three let go.
+#[test]
+fn an_abort_racing_a_plain_completion_frees_the_task_once() {
+    model(
+        "an_abort_racing_a_plain_completion_frees_the_task_once",
+        32,
+        || {
+            let scheds = Count::new();
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let (runnable, task) = spawn(async { 7u8 }, Sched::new(&queue, &scheds));
+            let abort = task.abort_handle();
+            let aborter = thread::spawn(move || abort.abort());
+            runnable.run();
+            aborter.join().unwrap();
+            while let Some(runnable) = pop(&queue) {
+                runnable.run();
+            }
+            let out = block_on(task.fallible());
+            assert!(matches!(out, Some(7) | None), "the output or none of it");
+            assert_eq!(scheds.get(), 1, "the memory went once");
+        },
+    );
+}
+
 /// The last waker of an idle task is dropped on one thread while the handle
 /// is detached on another: whoever is last closes the task and schedules it,
 /// and its run drops the future once.

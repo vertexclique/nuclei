@@ -123,8 +123,12 @@ pub(crate) struct Pool {
 /// The schedule of a blocking job: into the pool's queue.
 struct PoolSched(Arc<Pool>);
 
+crate::rt::task::concrete_raw_sched_ops!(POOL_OPS, PoolSched);
+
 // SAFETY: the push is the last use of `self`.
 unsafe impl Schedule for PoolSched {
+    const RAW_OPS: crate::rt::task::RawSchedOps = POOL_OPS;
+
     fn schedule(&self, runnable: Runnable, _info: ScheduleInfo) {
         let pool = Arc::clone(&self.0);
         pool.submit(runnable);
@@ -179,7 +183,7 @@ impl Pool {
         T: Send + 'static,
     {
         let (runnable, task) = task::spawn(async move { f() }, PoolSched(Arc::clone(self)));
-        runnable.schedule();
+        self.submit(runnable);
         task
     }
 
@@ -236,8 +240,11 @@ impl Pool {
         let (first, low) = (from / WORD, from % WORD);
         // The hint's word twice: its bits from the hint on, then, after the
         // others, its bits before it.
+        let mut next = first;
         for step in 0..=words {
-            let w = (first + step) % words;
+            // Wrapped by a compare: a division a word costs more than its look.
+            let w = next;
+            next = if w + 1 == words { 0 } else { w + 1 };
             let mut bits = self.index[w].load(Ordering::SeqCst);
             if step == 0 {
                 bits &= !0u64 << low;

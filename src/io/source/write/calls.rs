@@ -162,7 +162,7 @@ impl Source {
         }
         let sent = self.write.with_owner(
             &mut after,
-            &self.hooks_in(Some(shard)),
+            || self.hooks_in(Some(shard)),
             #[inline(always)]
             |_| {
                 // Relaxed: only this shard ever held the side, so the last release that stored

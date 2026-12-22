@@ -70,6 +70,7 @@ pub(crate) fn current_id() -> Option<Id> {
 }
 
 use self::raw::RawTask;
+pub(crate) use self::raw::{DetachedComplete, RawSched, RawSchedOps, concrete_raw_sched_ops};
 
 /// How a task came to be scheduled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,12 +92,16 @@ impl ScheduleInfo {
 ///
 /// # Safety
 ///
-/// `schedule` is called with `self` borrowed from the task's own memory.
+/// `schedule` is called with `self` borrowed from the memory of `runnable`'s
+/// own task, which an implementation may rely on to find `self` again.
 /// Once it has handed the runnable to a place another thread takes it from,
 /// that thread may run the task to its end and free it, `self` included: an
 /// implementation then must not touch `self` again unless it took a
 /// reference to the task before the handoff (a [`Runnable::waker`]).
-pub(crate) unsafe trait Schedule {
+pub(crate) unsafe trait Schedule: Sized {
+    /// Concrete `F`-independent transition entry points for this schedule.
+    const RAW_OPS: RawSchedOps = RawSched::<Self>::OPS;
+
     fn schedule(&self, runnable: Runnable, info: ScheduleInfo);
 
     /// Drops the task's future (`drop` does), where and as the schedule
@@ -340,6 +345,25 @@ where
 /// holds a waker.
 #[inline(always)]
 pub(crate) unsafe fn spawn_unchecked<F, S>(future: F, schedule: S) -> (Runnable, Task<F::Output>)
+where
+    F: Future,
+    S: Schedule,
+{
+    // SAFETY: the caller's contract.
+    unsafe { spawn_unchecked_with(future, || schedule) }
+}
+
+/// [`spawn_unchecked`] with the schedule that `schedule` makes, which must not
+/// panic: made once the task's memory is there, so it is written in place.
+///
+/// # Safety
+///
+/// As [`spawn_unchecked`]'s.
+#[inline(always)]
+pub(crate) unsafe fn spawn_unchecked_with<F, S>(
+    future: F,
+    schedule: impl FnOnce() -> S,
+) -> (Runnable, Task<F::Output>)
 where
     F: Future,
     S: Schedule,

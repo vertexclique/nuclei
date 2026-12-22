@@ -3,10 +3,16 @@
 //! reads into or writes from the caller's memory itself; only bytes read
 //! ahead are copied in.
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use core::any::TypeId;
 use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use core::mem::MaybeUninit;
 use core::pin::Pin;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 use std::io;
 use std::sync::Arc;
@@ -16,11 +22,104 @@ use super::{FileHooks, FileIo, deferred};
 use crate::buf::owned::{IoBuf, IoBufMut, OwnedBuf};
 use crate::io::side::After;
 
+/// What [`FileIo::read_now`] did.
+#[cfg_attr(
+    not(all(target_os = "linux", target_pointer_width = "64")),
+    allow(dead_code, reason = "only a page cache asked first is tried")
+)]
+pub(crate) enum ReadNow {
+    /// The read ended with `.0` bytes in the buffer.
+    Read(usize),
+    /// It is [`FileIo::read_owned`]'s to make, which does not ask the page
+    /// cache for it again.
+    Tried,
+    /// It is [`FileIo::read_owned`]'s to make.
+    Not,
+}
+
 impl FileIo {
+    /// A read at the cursor into the spare capacity of `buf` that needs
+    /// nothing of the file's state but its cursor, made before anything is
+    /// built to wait with: the state is free, no write goes before the read,
+    /// nothing was read ahead, and the page cache has the bytes.
+    #[inline(always)]
+    pub(crate) fn read_now<B>(self: &Arc<Self>, buf: &mut B) -> ReadNow
+    where
+        B: IoBufMut,
+    {
+        let (init, total) = (buf.bytes_init(), buf.bytes_total());
+        if init == total {
+            return ReadNow::Read(0);
+        }
+        // The runtime's own form may be the buffers of a vectored call, whose
+        // room is not one slice.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if init < total && TypeId::of::<B>() != TypeId::of::<OwnedBuf>() {
+            // SAFETY: the buffer's memory holds `total` bytes, writable past
+            // the `init` that hold data, and is not used otherwise meanwhile.
+            let spare = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.stable_mut_ptr().add(init).cast::<MaybeUninit<u8>>(),
+                    total - init,
+                )
+            };
+            let now = self.read_spare(spare);
+            if let ReadNow::Read(n) = now {
+                // SAFETY: the kernel wrote `n` bytes of the spare capacity,
+                // after the `init` that hold data.
+                unsafe { buf.set_init(init + n) };
+            }
+            return now;
+        }
+        ReadNow::Not
+    }
+
+    /// [`read_now`](Self::read_now) into `spare`: one function for every type
+    /// of buffer.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[inline(never)]
+    fn read_spare(self: &Arc<Self>, spare: &mut [MaybeUninit<u8>]) -> ReadNow {
+        if !self.reads_cached() {
+            return ReadNow::Not;
+        }
+        let hooks = FileHooks { io: self };
+        let read = |st: &mut super::FileState| {
+            // A cache not to be asked now leaves the read as it was: asked again by then, it
+            // may answer.
+            if !st.writes_idle() || st.ahead.is_some() || st.cache != super::cached::Cache::Try {
+                return ReadNow::Not;
+            }
+            // Read before the call, as in `poll_read_owned`.
+            let generation = self.generation();
+            let super::cached::Now::Read(n) =
+                super::cached::read_spare(self.fd.raw(), spare, st.cursor, &mut st.cache)
+            else {
+                return ReadNow::Tried;
+            };
+            let result = Ok(n);
+            tally_read(true, &result, |n| *n);
+            // The state was held all along: only the generation may have
+            // moved on. The bytes do not count then.
+            if generation != self.generation() {
+                return ReadNow::Not;
+            }
+            st.cursor += n as u64;
+            // What `FileHooks::releasing` publishes: the cursor moved, and
+            // whether bytes are unsent did not change.
+            self.cursor.store(st.cursor, Ordering::Release);
+            ReadNow::Read(n)
+        };
+        // SAFETY: the state is a side every hold of which goes through its word, from the
+        // file's making on (`FileIo::new`: `Side::new`).
+        let now = unsafe { self.state.with_free(&hooks, read) };
+        now.unwrap_or(ReadNow::Not)
+    }
+
     /// Reads at the cursor into the spare capacity of `buf`, after the bytes
     /// it holds, and gives it back with the read's result. The job reads
-    /// into `buf` itself (bytes read ahead are copied in instead).
-    pub(crate) fn read_owned<B>(self: &Arc<Self>, buf: B) -> ReadOwned<'_, B>
+    /// into `buf` itself (bytes read ahead are copied in instead). `tried`:
+    /// the page cache was asked for this read already.
+    pub(crate) fn read_owned<B>(self: &Arc<Self>, buf: B, tried: bool) -> ReadOwned<'_, B>
     where
         B: IoBufMut,
     {
@@ -28,6 +127,7 @@ impl FileIo {
             io: self,
             held: Some(OwnedBuf::filled(buf)),
             job: ManuallyDrop::new(None),
+            tried,
             buf: PhantomData,
         }
     }
@@ -40,10 +140,14 @@ impl FileIo {
         cx: &mut Context<'_>,
         held: &mut Option<OwnedBuf>,
         job: &mut Option<LentRead>,
+        tried: &mut bool,
     ) -> Poll<io::Result<usize>> {
         if held.as_ref().is_some_and(|b| b.len() == b.capacity()) {
             return Poll::Ready(Ok(0));
         }
+        // Only a file whose page cache is asked first looks at it.
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let _ = tried;
         let waker = cx.waker();
         let mut after = After::default();
         let hooks = FileHooks { io: self };
@@ -110,7 +214,8 @@ impl FileIo {
                 // Bytes the page cache has go into the buffer at once, with
                 // no job; they count as a job's would.
                 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-                if self.reads_cached()
+                if !core::mem::take(tried)
+                    && self.reads_cached()
                     && let super::cached::Now::Read(n) =
                         super::cached::read(self.fd.raw(), buf, at, &mut st.cache)
                 {
@@ -170,6 +275,9 @@ pub(crate) struct ReadOwned<'a, B> {
     io: &'a Arc<FileIo>,
     held: Option<OwnedBuf>,
     job: ManuallyDrop<Option<LentRead>>,
+    /// The page cache was asked for the read already, and is not asked again
+    /// before the read goes to a job.
+    tried: bool,
     buf: PhantomData<fn() -> B>,
 }
 
@@ -181,7 +289,12 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let result = core::task::ready!(this.io.poll_read_owned(cx, &mut this.held, &mut this.job));
+        let result = core::task::ready!(this.io.poll_read_owned(
+            cx,
+            &mut this.held,
+            &mut this.job,
+            &mut this.tried,
+        ));
         Poll::Ready((result, this.held.take().unwrap_or_default().into_filled()))
     }
 }

@@ -60,6 +60,13 @@ impl Header {
         }
     }
 
+    /// Whether the cell holds a waker, for the task's destroy: nothing else reaches the task.
+    #[inline(always)]
+    pub(super) fn keeps_awaiter(&mut self) -> bool {
+        // SAFETY: the caller's exclusive borrow.
+        self.awaiter.with_mut(|cell| unsafe { (*cell).is_some() })
+    }
+
     /// Takes the awaiter out and wakes it, unless it would wake `current`.
     pub(super) fn notify(&self, current: Option<&Waker>) {
         if let Some(waker) = self.take(current) {
@@ -107,6 +114,21 @@ impl Header {
         // reaches the cell until the caller's exchange clears the flag.
         let waker = self.awaiter.with_mut(|cell| unsafe { (*cell).take() });
         (waker, true, state | NOTIFYING)
+    }
+
+    /// [`claim`](Self::claim) from `state`, a word just read with neither flag in it: the waker
+    /// the cell holds, or the word as it is now, nothing claimed, if it changed meanwhile.
+    #[inline(always)]
+    pub(super) fn claim_seen(&self, state: usize) -> Result<Option<Waker>, usize> {
+        debug_assert_eq!(state & (NOTIFYING | REGISTERING), 0);
+        self.state.compare_exchange_weak(
+            state,
+            state | NOTIFYING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )?;
+        // SAFETY: as in `claim`.
+        Ok(self.awaiter.with_mut(|cell| unsafe { (*cell).take() }))
     }
 
     /// Whether the waker last stored wakes as `waker` does (`will_wake`):
@@ -166,6 +188,30 @@ impl Header {
             Ordering::Relaxed,
         );
 
+        // The common registration: no notifier came, and one exchange gives the cell up.
+        let state = match self.state.compare_exchange_weak(
+            state,
+            (state & !REGISTERING) | AWAITER,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // No flag is held: a user waker that panics here is caught.
+                if let Some(old) = old {
+                    drop_caught(old);
+                }
+                return;
+            }
+            Err(actual) => actual,
+        };
+        self.end_register(state, old);
+    }
+
+    /// The end of a [`register`](Self::register) whose first exchange found the word changed to
+    /// `state`; `old` is the waker it replaced.
+    #[cold]
+    #[inline(never)]
+    fn end_register(&self, mut state: usize, old: Option<Waker>) {
         let mut missed = None;
         loop {
             // A notifier came while the waker was stored: it took nothing, so

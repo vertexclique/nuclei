@@ -456,12 +456,14 @@ impl Ring {
     /// Submits the queued entries and looks at the completions without waiting, entering the
     /// kernel only when something is queued, `must_enter` says so, or [`Ring::look_needs_enter`]
     /// does. Returns whether it entered.
+    #[inline(always)]
     pub(crate) fn submit_or_look(&mut self, must_enter: bool) -> io::Result<bool> {
         self.sq.publish();
-        if self.sq.ready() == 0 && !must_enter && !self.look_needs_enter() {
+        let queued = self.sq.ready();
+        if queued == 0 && !must_enter && !self.look_needs_enter() {
             return Ok(false);
         }
-        self.enter(0, None, true).map(|_| true)
+        self.enter_published(queued, 0, None, true).map(|_| true)
     }
 
     /// Whether the kernel flags task work for this ring to run (`IORING_SQ_TASKRUN`).
@@ -476,6 +478,7 @@ impl Ring {
     /// Returns how many entries the kernel took (0 when none were queued). `EINTR` surfaces as
     /// `ErrorKind::Interrupted`. If the kernel dropped completions the call fails with a message
     /// saying so.
+    #[inline(always)]
     pub(crate) fn submit_and_wait(
         &mut self,
         min_complete: u32,
@@ -484,6 +487,9 @@ impl Ring {
         self.enter(min_complete, timeout, true)
     }
 
+    /// Each caller passes constants most of the work here folds away with. Inlined into the
+    /// poller's wait, whichever codegen unit holds it.
+    #[inline(always)]
     fn enter(
         &mut self,
         min_complete: u32,
@@ -492,6 +498,18 @@ impl Ring {
     ) -> io::Result<u32> {
         self.sq.publish();
         let queued = self.sq.ready();
+        self.enter_published(queued, min_complete, timeout, getevents)
+    }
+
+    /// [`enter`](Self::enter) once the entries queued, `queued` of them, are published.
+    #[inline(always)]
+    fn enter_published(
+        &mut self,
+        queued: u32,
+        min_complete: u32,
+        timeout: Option<Duration>,
+        getevents: bool,
+    ) -> io::Result<u32> {
         let mut flags = if getevents { IORING_ENTER_GETEVENTS } else { 0 };
         if self.flags & IORING_SETUP_SQPOLL != 0 {
             if self.sq.sqpoll_needs_wakeup() {
@@ -538,8 +556,8 @@ impl Ring {
     }
 
     /// Asks the kernel which opcodes it implements.
-    pub(crate) fn register_probe(&self) -> io::Result<OpcodeSet> {
-        let mut probe = ProbeBuf::default();
+    pub(crate) fn register_probe(&self) -> io::Result<Probed> {
+        let mut probe = Probed::default();
         // SAFETY: `probe` is a probe header followed by room for `PROBE_OPS` entries, as the
         // opcode expects.
         unsafe {
@@ -549,13 +567,7 @@ impl Ring {
                 PROBE_OPS as u32,
             )
         }?;
-        let mut set = OpcodeSet::default();
-        for op in probe.ops.iter().take(usize::from(probe.head.ops_len)) {
-            if op.flags & IO_URING_OP_SUPPORTED != 0 {
-                set.insert(op.op);
-            }
-        }
-        Ok(set)
+        Ok(probe)
     }
 
     /// Registers an empty table of `slots` fixed files: an entry then names a slot

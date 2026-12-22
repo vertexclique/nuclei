@@ -26,13 +26,21 @@ impl Shard {
     /// the outermost `block_on` of the thread; then leaves, whether the
     /// call returned or unwound, so what waits on this shard is handed on.
     pub(crate) fn block_on_then_leave<F: core::future::Future>(&self, future: F) -> F::Output {
-        let mut future = core::pin::pin!(future);
+        let mut slot = core::pin::pin!(super::run::PollSlot::new(future));
+        self.block_on_root_then_leave(&mut slot);
+        // SAFETY: `block_on_root_then_leave` returns only after a poll of `slot` answered `true`.
+        unsafe { slot.as_mut().take_output() }
+    }
+
+    /// [`block_on_then_leave`](Self::block_on_then_leave) for a future in its slot, or already
+    /// behind a pointer: returns once a poll of `root` answered that it is ready.
+    #[inline(always)]
+    pub(crate) fn block_on_root_then_leave<R: super::run::Root>(&self, root: &mut R) {
         crate::rt::context::deeper(self.limits.max_nesting, || {
             let signal = self.signal();
-            let output = self.run_then_leave(future.as_mut(), &signal);
+            self.run_then_leave(root, &signal);
             self.keep_signal(signal);
-            output
-        })
+        });
     }
 
     /// The outermost `block_on` of a thread outside the runtime returned,

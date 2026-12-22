@@ -40,3 +40,7 @@ pub(super) const REFERENCE: usize = 1 << 8;
 
 /// The flag bits.
 pub(super) const FLAGS: usize = REFERENCE - 1;
+
+/// What keeps a task's memory: a reference, or its handle. A word with none of these bits is a
+/// task nothing reaches any more.
+pub(super) const HELD: usize = !FLAGS | TASK;

@@ -53,14 +53,14 @@
 (* runtime shuts down (`finish_home`, `home_done`), and waits as a spare.  *)
 (*                                                                          *)
 (* With `Nested`, a call may run a nested `block_on` on the same shard and *)
-(* slot (`Shard::block_on` in src/rt/shard/run.rs, from `block_on_here` in *)
-(* src/rt/runtime.rs): its loop polls the nested future outside the shard  *)
-(* in a new epoch and comes back as any poll's end does. A future may      *)
-(* finish in the very poll that found its shard taken: the loop answers    *)
-(* its output, and its caller looks at the take before it touches the      *)
-(* shard (`context::detached_from`), so `block_on` keeps no waker on the   *)
-(* shard it lost (`keep_signal`) and a worker's loop never answers         *)
-(* "stopped" for a shard that was taken (`run_worker`). With               *)
+(* slot (`Shard::block_on_erased` in src/rt/shard/run.rs, from             *)
+(* `block_on_here` in src/rt/runtime.rs): its loop polls the nested future *)
+(* outside the shard in a new epoch and comes back as any poll's end does. *)
+(* A future may finish in the very poll that found its shard taken: the    *)
+(* loop answers its output, and its caller looks at the take before it     *)
+(* touches the shard (`context::detached_from`), so `block_on` keeps no    *)
+(* waker on the shard it lost (`keep_signal`) and a worker's loop never    *)
+(* answers "stopped" for a shard that was taken (`run_worker`). With       *)
 (* `Fence = "full"` the process has no heavy fence (`Monitor::full_fence`  *)
 (* in src/rt/handoff/monitor.rs: macOS, the BSDs, a Linux without          *)
 (* membarrier): both sides take a sequentially consistent fence instead,  *)
@@ -384,8 +384,8 @@ B_in:
         inS := inS \ {self};
         goto R_task;
     or
-        \* The call runs a nested `block_on` on this shard (`Shard::block_on`), whose loop polls
-        \* its future on the same slot.
+        \* The call runs a nested `block_on` on this shard (`Shard::block_on_erased`), whose loop
+        \* polls its future on the same slot.
         await Nested /\ nests < 1;
         nests := nests + 1;
         goto N_out;

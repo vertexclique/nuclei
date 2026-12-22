@@ -111,6 +111,7 @@ use futures_io::{AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite};
 
 use crate::buf::owned::{IoBuf, IoBufMut, OwnedBuf};
 use crate::buf::vectored::{self, IoVecBuf, IoVecBufMut};
+use crate::fs::file::ReadNow;
 use crate::io::Handle;
 use crate::io::source::Kind;
 
@@ -155,7 +156,27 @@ impl Handle<StdFile> {
     /// it was. `buf` is any [`IoBufMut`]: a `Vec<u8>`, an
     /// [`AlignedBuf`](crate::io::AlignedBuf) for a file opened for direct IO,
     /// or a type of the caller's.
-    pub async fn read_owned<B>(&self, buf: B) -> (io::Result<usize>, B)
+    pub async fn read_owned<B>(&self, mut buf: B) -> (io::Result<usize>, B)
+    where
+        B: IoBufMut,
+    {
+        let mut tried = false;
+        if self.is_regular()
+            && let Some(file) = self.file.get()
+        {
+            match file.read_now(&mut buf) {
+                ReadNow::Read(n) => return (Ok(n), buf),
+                ReadNow::Tried => tried = true,
+                ReadNow::Not => {}
+            }
+        }
+        self.read_owned_waiting(buf, tried).await
+    }
+
+    /// [`read_owned`](Self::read_owned) of a read not made before its future: a stream's, a
+    /// file's first, one that waits. One future for them all, so a read made at once leaves one
+    /// place to look at as it is dropped. `tried`: the page cache was asked for it already.
+    async fn read_owned_waiting<B>(&self, buf: B, tried: bool) -> (io::Result<usize>, B)
     where
         B: IoBufMut,
     {
@@ -163,7 +184,7 @@ impl Handle<StdFile> {
             return self.source().read_owned(buf).await;
         }
         match self.file() {
-            Ok(file) => file.read_owned(buf).await,
+            Ok(file) => file.read_owned(buf, tried).await,
             Err(err) => (Err(err), buf),
         }
     }

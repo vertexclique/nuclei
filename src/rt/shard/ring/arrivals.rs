@@ -7,9 +7,23 @@ use std::sync::Arc;
 
 use super::{ACCEPT_CAP, ShardRing};
 use crate::io::side::After;
+use crate::io::source::Source;
 use crate::io::source::ring::{Arrival, RingMem};
 use crate::rt::counters::tally;
 use crate::rt::shard::Shard;
+use crate::rt::shard::recv::RecvGroup;
+
+/// Counts a chunk of `len` bytes against the cap of the receive that holds `held`; whether the
+/// receive, not `stopping` yet, is past it and must be stopped, which it is marked for.
+#[inline(always)]
+fn past_cap(group: &RecvGroup, held: &mut usize, stopping: &mut bool, len: u32) -> bool {
+    *held += group.charge(len);
+    if *held <= group.cap() || *stopping {
+        return false;
+    }
+    *stopping = true;
+    true
+}
 
 impl ShardRing {
     /// Buffer `bid` of the receive group came with `res` bytes for the
@@ -27,117 +41,150 @@ impl ShardRing {
         more: bool,
         stays: bool,
     ) {
+        let mut recv = self.recv.borrow_mut();
+        let Some(group) = recv.as_mut() else {
+            return;
+        };
+        let mut ops = self.ops.borrow_mut();
+        let mut op = ops.get_mut(user_data);
+        let len = u32::try_from(res).unwrap_or(0);
+        // A stream's bytes, the usual arrival, in one straight way.
+        if let Some(op) = op.as_deref_mut()
+            && let RingMem::RecvMulti {
+                held,
+                stopping,
+                looked,
+            } = &mut op.mem
+            && len > 0
+            && let handed @ Some(_) = group.hand_out(user_data, bid, len, more)
+        {
+            tally::read(len as usize);
+            let look = stays && !*looked;
+            let stop = past_cap(group, held, stopping, len);
+            let (source, epoch) = (Arc::as_ptr(&op.source), op.epoch);
+            drop(ops);
+            drop(recv);
+            if stop {
+                self.cancel(user_data);
+            }
+            if look {
+                self.look_for_end(user_data);
+            }
+            // SAFETY: `source` is the op's, whose entry nothing removed since.
+            unsafe {
+                self.deliver(
+                    source,
+                    #[inline(always)]
+                    |source, after| source.ring_chunk(handed, epoch, shard, after),
+                );
+            }
+            return;
+        }
         let mut stop = false;
         let mut look = false;
         let delivery = {
-            let mut recv = self.recv.borrow_mut();
-            let Some(group) = recv.as_mut() else {
-                return;
-            };
-            let mut ops = self.ops.borrow_mut();
-            let held = ops.get_mut(user_data).and_then(|op| {
-                let source = std::sync::Arc::as_ptr(&op.source);
+            let held = op.and_then(|op| {
+                let source = Arc::as_ptr(&op.source);
+                let kind = op.source.kind();
                 match &mut op.mem {
-                    RingMem::RecvMulti {
-                        held,
-                        stopping,
-                        looked,
-                    } => {
+                    // No bytes, or a buffer outside the group.
+                    RingMem::RecvMulti { looked, .. } => {
                         look = !*looked;
-                        Some((op.epoch, held, Some(stopping), false, source))
+                        None
                     }
                     RingMem::RecvFromMulti { held, stopping, .. } => {
-                        Some((op.epoch, held, Some(stopping), true, source))
+                        Some((op.epoch, held, Some(stopping), Some(kind), source))
                     }
                     // Cancelled already, its end looked at by the receive the side has now: what
                     // it took still goes to the side (`RingMem::RecvZombie`).
                     RingMem::RecvZombie { held, msg } => {
-                        Some((op.epoch, held, None, msg.is_some(), source))
+                        let datagram = msg.is_some().then_some(kind);
+                        Some((op.epoch, held, None, datagram, source))
                     }
                     _ => None,
                 }
             });
-            match (u32::try_from(res), held) {
-                (Ok(len @ 1..), Some((epoch, held, stopping, datagram, source))) => {
-                    match group.hand_out(user_data, bid, len, more) {
-                        Some(chunk) => {
-                            if !datagram {
-                                tally::read(len as usize);
-                            }
-                            *held += chunk.charged(group);
-                            if *held > group.cap()
-                                && let Some(stopping) = stopping
-                                && !*stopping
-                            {
-                                *stopping = true;
-                                stop = true;
-                            }
-                            Some((source, chunk, epoch, datagram))
-                        }
-                        // An id or a length outside the group: the buffer goes back.
-                        None => {
-                            group.give_back(bid, len, more);
-                            None
-                        }
+            // No bytes, no receive to give them to, or an id or a length outside the group: the
+            // buffer goes back at once.
+            let handed = held
+                .filter(|_| len > 0)
+                .and_then(|held| Some((held, group.hand_out(user_data, bid, len, more)?)));
+            match handed {
+                Some(((epoch, held, stopping, datagram, source), chunk)) => {
+                    match stopping {
+                        Some(stopping) => stop = past_cap(group, held, stopping, len),
+                        None => *held += group.charge(len),
                     }
+                    Some((source, chunk, epoch, datagram))
                 }
-                // No bytes, or no receive to give them to: the buffer goes
-                // back at once.
-                _ => {
-                    group.give_back(bid, u32::try_from(res).unwrap_or(0), more);
+                None => {
+                    group.give_back(bid, len, more);
                     None
                 }
             }
         };
+        drop(ops);
+        drop(recv);
         if stop {
             self.cancel(user_data);
         }
         if look && stays {
             self.look_for_end(user_data);
         }
-        // Handed over with nothing borrowed: the source may submit at once.
-        if let Some((source, chunk, epoch, datagram)) = delivery {
-            // The view below is taken inside the batch's `Unwound` (`wait`), which drops after it.
-            let mut after = After::default();
-            let starved = {
-                // SAFETY: the op's slab entry owns a strong count of the
-                // source until its final completion, which this thread
-                // processes only after this call returns. Until the view is
-                // dropped below nothing runs foreign code or removes the
-                // entry: a cancel only queues a cancel entry (a multishot
-                // receive never waits for room), and the shard's shutdown
-                // runs on this thread outside any source code. The wakes
-                // run after the view is gone. The view is never dropped as
-                // an `Arc`.
-                let source =
-                    core::mem::ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(source) });
-                #[cfg(test)]
-                {
-                    let (armed, arrived, dry) = self.counts.get();
-                    self.counts.set((armed, arrived + 1, dry));
+        let Some((source, chunk, epoch, datagram)) = delivery else {
+            return;
+        };
+        let arrival = match datagram {
+            // A buffer not laid out as the kernel says is only given back.
+            Some(kind) => match crate::io::source::ring::datagram_of(chunk, kind) {
+                Some((payload, from)) => {
+                    tally::read(payload.len());
+                    Arrival::Datagram(payload, from)
                 }
-                let arrival = if datagram {
-                    // A buffer not laid out as the kernel says is only given back.
-                    match crate::io::source::ring::datagram_of(chunk, source.kind()) {
-                        Some((payload, from)) => {
-                            tally::read(payload.len());
-                            Arrival::Datagram(payload, from)
-                        }
-                        None => return,
-                    }
-                } else {
-                    Arrival::Chunk(chunk)
-                };
-                source.ring_arrival(arrival, epoch, shard, &mut after);
-                after.starved().then(|| std::sync::Arc::clone(&source))
-            };
-            // The usual end, a waker of the reader alone, is woken inline.
-            if let Some(source) = starved {
-                source.wait_for_buffer();
-                after.run();
-            } else if let Err(after) = after.settle_light() {
-                after.run();
+                None => return,
+            },
+            None => {
+                tally::read(len as usize);
+                Arrival::Chunk(chunk)
             }
+        };
+        // SAFETY: as above.
+        unsafe {
+            self.deliver(source, |source, after| {
+                source.ring_arrival(arrival, epoch, shard, after);
+            });
+        }
+    }
+
+    /// Has `source` take what its receive brought with `take`, with nothing of the ring borrowed:
+    /// the source may submit at once.
+    ///
+    /// # Safety
+    ///
+    /// `source` is that of an operation in flight, on whose completion this thread works.
+    #[inline(always)]
+    unsafe fn deliver(&self, source: *const Source, take: impl FnOnce(&Arc<Source>, &mut After)) {
+        // The view below is taken inside the batch's `Unwound` (`wait`), which drops after it.
+        let mut after = After::default();
+        // SAFETY: the op's slab entry owns a strong count of the
+        // source until its final completion, which this thread
+        // processes only after this call returns. Until the view is
+        // last used nothing runs foreign code or removes the
+        // entry: a cancel only queues a cancel entry (a multishot
+        // receive never waits for room), and the shard's shutdown
+        // runs on this thread outside any source code. The wakes
+        // run after the view's last use. The view is never dropped as
+        // an `Arc`.
+        let source = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(source) });
+        #[cfg(test)]
+        {
+            let (armed, arrived, dry) = self.counts.get();
+            self.counts.set((armed, arrived + 1, dry));
+        }
+        take(&source, &mut after);
+        // The usual end, a waker of the reader alone, is woken inline.
+        if let Err(after) = after.settle_light() {
+            source.settle_rest(after);
         }
     }
 

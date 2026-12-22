@@ -45,6 +45,19 @@ pub(crate) use loom::sync::Arc;
 /// The shared state made per operation: loom's `Arc` in the models.
 #[cfg(all(loom, test))]
 pub(crate) use loom::sync::Arc as BlockArc;
+
+/// A [`BlockArc`] of what `value` makes, written in place.
+#[cfg(not(all(loom, test)))]
+#[inline(always)]
+pub(crate) fn block_arc_with<T>(value: impl FnOnce() -> T) -> BlockArc<T> {
+    BlockArc::new_with(value)
+}
+
+/// A [`BlockArc`] of what `value` makes.
+#[cfg(all(loom, test))]
+pub(crate) fn block_arc_with<T>(value: impl FnOnce() -> T) -> BlockArc<T> {
+    BlockArc::new(value())
+}
 #[cfg(not(all(loom, test)))]
 #[allow(unused_imports)]
 pub(crate) use std::sync::Arc;

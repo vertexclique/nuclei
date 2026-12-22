@@ -208,7 +208,7 @@ fn a_home_is_served_while_the_inbox_stays_full() {
         let (runnable, task) = unsafe {
             crate::rt::task::spawn_unchecked(
                 async {},
-                Sched::<false>::counted(Arc::clone(&shard.shared), None, None),
+                Sched::<false>::counted(Arc::clone(&shard.shared), None),
             )
         };
         shard.shared.push_remote(runnable);
@@ -222,7 +222,7 @@ fn a_home_is_served_while_the_inbox_stays_full() {
         let (runnable, task) = unsafe {
             crate::rt::task::spawn_unchecked(
                 async move { ran.store(true, Ordering::SeqCst) },
-                Sched::<true>::counted(Arc::clone(&shard.shared), Some(Arc::clone(&home)), None),
+                Sched::<true>::counted(Arc::clone(&shard.shared), Arc::clone(&home), None),
             )
         };
         // SAFETY: this thread is the home's, and the new task is on no list.
@@ -556,4 +556,48 @@ fn a_park_that_backs_out_again_and_again_still_looks_at_the_driver() {
         shard.looks.get() - before >= 2,
         "the driver was never looked at while the park kept backing out"
     );
+}
+
+/// Counts its drops.
+struct Counted(std::rc::Rc<core::cell::Cell<usize>>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// An output its `block_on` never took (the call unwound past it) is dropped with the slot.
+#[test]
+fn a_slot_drops_the_output_nobody_took() {
+    let drops = std::rc::Rc::new(core::cell::Cell::new(0));
+    {
+        let output = Counted(std::rc::Rc::clone(&drops));
+        let mut slot = core::pin::pin!(super::run::PollSlot::new(core::future::ready(output)));
+        let mut cx = core::task::Context::from_waker(Waker::noop());
+        assert!(slot.as_mut().erased().poll(&mut cx));
+        assert_eq!(drops.get(), 0);
+    }
+    assert_eq!(drops.get(), 1);
+}
+
+/// A slot ended through its pointer drops its future there, once, and nothing more as it goes.
+#[test]
+fn an_ended_slot_drops_its_future_ahead_of_itself() {
+    let drops = std::rc::Rc::new(core::cell::Cell::new(0));
+    {
+        let held = Counted(std::rc::Rc::clone(&drops));
+        let mut slot = core::pin::pin!(super::run::PollSlot::new(async move {
+            let _held = held;
+            core::future::pending::<()>().await;
+        }));
+        let mut cx = core::task::Context::from_waker(Waker::noop());
+        let mut erased = slot.as_mut().erased();
+        assert!(!erased.poll(&mut cx));
+        assert_eq!(drops.get(), 0);
+        // SAFETY: nothing polls the future again.
+        unsafe { erased.end() };
+        assert_eq!(drops.get(), 1);
+    }
+    assert_eq!(drops.get(), 1);
 }

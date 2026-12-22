@@ -519,7 +519,9 @@ impl RingIo<'_> {
 impl<'a> RingIo<'a> {
     /// What submits operations from this thread; elsewhere the ring's own
     /// thread is kicked to submit what the side wants, and before the
-    /// registration nothing is.
+    /// registration nothing is. Always inlined: it is one look, on the way of
+    /// every operation, which fat LTO else leaves a call.
+    #[inline(always)]
     pub(crate) fn issuer(self, after: &mut After) -> Option<RingIssuer<'a>> {
         match self {
             RingIo::Here { ring, source, file } => Some(RingIssuer { ring, source, file }),
@@ -984,6 +986,54 @@ impl Source {
             self.read.defer(super::read_work::ARRIVALS, after, &hooks);
         }
         self.kick(after);
+    }
+
+    /// As [`ring_arrival`](Self::ring_arrival), of a stream's bytes: the side's owner takes them
+    /// under its biased hold with nothing else of a hold (`Side::with_owner`), as nothing of a
+    /// stream's read side is published as it lets go; any other goes that way.
+    #[inline(always)]
+    pub(crate) fn ring_chunk(
+        self: &Arc<Self>,
+        mut chunk: Option<crate::rt::shard::recv::RingChunk>,
+        epoch: u32,
+        shard: Option<&crate::rt::shard::Shard>,
+        after: &mut After,
+    ) {
+        if let Some(shard) = shard {
+            let addr = shard.shared_addr();
+            if self.reg.home.load(Ordering::Relaxed) == addr && self.read.owned_by(addr) {
+                let waiter = self.read.with_owner(
+                    after,
+                    || self.hooks_in(Some(shard)),
+                    #[inline(always)]
+                    |st| {
+                        if self.read_arrivals.is_empty() {
+                            st.take_chunk(&mut chunk, epoch)
+                        } else {
+                            None
+                        }
+                    },
+                );
+                if let Some(Some(waiter)) = waiter {
+                    after.wake_one(waiter);
+                }
+            }
+        }
+        if let Some(chunk) = chunk {
+            self.ring_chunk_any(chunk, epoch, shard, after);
+        }
+    }
+
+    /// [`ring_chunk`](Self::ring_chunk) of a side its owner does not take at once.
+    #[inline(never)]
+    fn ring_chunk_any(
+        self: &Arc<Self>,
+        chunk: crate::rt::shard::recv::RingChunk,
+        epoch: u32,
+        shard: Option<&crate::rt::shard::Shard>,
+        after: &mut After,
+    ) {
+        self.ring_arrival(Arrival::Chunk(chunk), epoch, shard, after);
     }
 
     /// Cancels the side's operation of `user_data`, on its ring's thread;

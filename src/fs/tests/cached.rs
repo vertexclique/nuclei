@@ -81,3 +81,24 @@ fn a_lent_read_of_bytes_not_cached_reads_them_through_its_job() {
     });
     assert!(got == data, "the bytes read differ from the file's");
 }
+
+/// A read the page cache refused with an error of its own (here a file not
+/// opened to read) asks it once, then goes to its job, which answers.
+#[test]
+fn a_lent_read_the_cache_refused_asks_it_once() {
+    let rt = runtime();
+    let tmp = Temp::new("refused");
+    let path = tmp.file("data");
+    std::fs::write(&path, b"bytes").unwrap();
+    rt.block_on(async {
+        let file = Handle::new(File::options().write(true).open(&path).unwrap()).unwrap();
+        let fd = file.file().unwrap().jobs_fd();
+        crate::io::sys::file_calls::take(fd);
+        let (n, buf) = within(file.read_owned(Vec::with_capacity(8))).await;
+        assert_eq!(n.unwrap_err().raw_os_error(), Some(libc::EBADF));
+        assert!(buf.is_empty());
+        // The look at the cache, and the pool's read where no ring runs it.
+        let calls = crate::io::sys::file_calls::take(fd);
+        assert!(calls.len() <= 2, "the cache was asked again: {calls:?}");
+    });
+}

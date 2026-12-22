@@ -218,7 +218,8 @@ macro destroy(by) begin
     if ~("free" \in Panics /\ Mutation = "free_skips") then
         freed := TRUE;                       \* the memory goes back
         frees := frees + 1;                  \* (record) once more
-        \* A waker still in the awaiter cell goes with what the memory holds (`drop_in_place`).
+        \* A waker still in the awaiter cell goes with what the memory holds (`drop_head`: with
+        \* none there, the schedule is dropped alone).
         \* MUTATION destroy_keeps_awaiter: the free leaves it there, never dropped (a leak of
         \* the awaiter's own task).
         if Mutation # "destroy_keeps_awaiter" then slot := 0; end if;
@@ -454,16 +455,16 @@ G_drop_old:
 end procedure;
 
 (***************************************************************************)
-(* `Runnable::drop` (`RawTask::drop_runnable`): a runnable dropped without *)
-(* being run, by whoever holds it: a runner at the runtime's shutdown (a   *)
-(* shard's queues as it goes, `release_inbox`), or the waker thread whose  *)
-(* push found the shard stopped (`Shared::push_remote`, `drop_stopped`).   *)
-(* `by` names the dropper. It closes the task unless it completed or is    *)
-(* closed already, drops the future it owns, clears SCHEDULED in one       *)
-(* exchange that settles the drop's panic, takes a stored waker and wakes  *)
-(* it, and lets go of its reference. The order is what a handle that       *)
-(* cancelled relies on: it sees the task closed, waits while SCHEDULED or  *)
-(* RUNNING is set, and is woken once the future is gone.                   *)
+(* `Runnable::drop` (`RawSched::drop_runnable`): a runnable dropped        *)
+(* without being run, by whoever holds it: a runner at the runtime's       *)
+(* shutdown (a shard's queues as it goes, `release_inbox`), or the waker   *)
+(* thread whose push found the shard stopped (`Shared::push_remote`,       *)
+(* `drop_stopped`). `by` names the dropper. It closes the task unless it   *)
+(* completed or is closed already, drops the future it owns, clears        *)
+(* SCHEDULED in one exchange that settles the drop's panic, takes a stored *)
+(* waker and wakes it, and lets go of its reference. The order is what a   *)
+(* handle that cancelled relies on: it sees the task closed, waits while   *)
+(* SCHEDULED or RUNNING is set, and is woken once the future is gone.      *)
 (***************************************************************************)
 procedure Unrun(by)
 variables uAwt = FALSE;   \* the word the clearing exchange read showed a stored waker
@@ -580,15 +581,16 @@ R_poll:
 R_branch:
     if ready then goto R_store; else goto R_pend_drop; end if;
 R_store:
-    \* Ready: the word is read (`settle_run`), the future is dropped (its drop may panic:
-    \* caught, held) and its output written where it was. The claim below decides on that
-    \* word, which may be stale by then: a cancel's notify may have taken the waker it showed.
+    \* Ready (`RawTask::finish_ready`): the future is dropped (its drop may panic: caught,
+    \* held) and its output written where it was, then the word is read. The claim below
+    \* decides on that word, which may be stale by then: a cancel's notify may have taken the
+    \* waker it showed.
     touch();
-    seenAwt := awt;
     dropFuture("runner");
     futurePanics();
     output := "stored";
     outDropped := FALSE;
+    seenAwt := awt;
     claimed := FALSE;
     took[self] := 0;
     \* MUTATION release_after_complete: the run lets go of its reference after the
@@ -618,18 +620,23 @@ R_outcome:
         shutFate := IF Mutation = "shutdown_aborts" THEN "aborted" ELSE "told";
     end if;
 R_claim:
-    \* `Header::claim`, when the word the run read shows a stored waker it has not claimed:
-    \* fetch_or(NOTIFYING). A registration or a notification in progress keeps the cell and
-    \* the flag, and the waker is theirs to wake. On a stale word the cell may be empty now:
-    \* the claim holds NOTIFYING over nothing until the exchange, and a registration meanwhile
-    \* wakes its own waker (`G_try`).
+    \* `Header::claim_seen` (one exchange from the word the run read) or `Header::claim`
+    \* (fetch_or(NOTIFYING)), when that word shows a stored waker the run has not claimed. A
+    \* registration or a notification in progress keeps the cell and the flag, and the waker is
+    \* theirs to wake: the fetch_or raises NOTIFYING all the same; the exchange, which fails on
+    \* the changed word, and a completion that read a word with a flag up, leave it as it is.
+    \* On a stale word the cell may be empty now (`Header::claim`'s way: the exchange fails on
+    \* a word that changed): the claim holds NOTIFYING over nothing until the exchange, and a
+    \* registration meanwhile wakes its own waker (`G_try`).
     if seenAwt /\ ~claimed then
         touch();
         if ~(ntf \/ reg) then
             claimed := TRUE;
             claimNow := TRUE;
+            ntf := TRUE;
+        else
+            either ntf := TRUE; or skip; end either;
         end if;
-        ntf := TRUE;
     end if;
 R_claim_cell:
     \* The cell is the run's: it takes the waker, NOTIFYING held until the exchange below.

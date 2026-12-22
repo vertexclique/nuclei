@@ -6,12 +6,14 @@
 //! after that tries the cache again once that job's bytes were taken (the
 //! job's read brought what follows into the cache as it read ahead).
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::buf::owned::OwnedBuf;
 use crate::io::raw::Raw;
 
-/// Whether the kernel has the call: cleared for good if it has none.
+/// Whether the kernel has the call: cleared for good if it has none. Read once per file, as its
+/// state is made ([`Cache::at_first`]).
 static CALL: AtomicBool = AtomicBool::new(true);
 
 /// Whether the kernel has the call, as far as a read found.
@@ -29,8 +31,20 @@ pub(super) enum Cache {
     /// The last one found its bytes missing: reads go to their jobs until
     /// a job's bytes are taken.
     Cold,
-    /// The file's filesystem refused the flag: every read goes to its job.
+    /// The kernel has no such call, the file's filesystem refused the flag, or the file is
+    /// opened for direct IO, whose calls go to the device: every read goes to its job.
     Never,
+}
+
+impl Cache {
+    /// What a file's first read does: `direct`, whether the file is opened for direct IO.
+    pub(super) fn at_first(direct: bool) -> Self {
+        if direct || !CALL.load(Ordering::Relaxed) {
+            Self::Never
+        } else {
+            Self::Try
+        }
+    }
 }
 
 /// What a read the page cache may answer did.
@@ -49,13 +63,30 @@ pub(super) enum Now {
 /// has the bytes now.
 #[inline]
 pub(super) fn read(fd: Raw, buf: &mut OwnedBuf, at: u64, cache: &mut Cache) -> Now {
-    if *cache != Cache::Try || !CALL.load(Ordering::Relaxed) || buf.vectored_mut().is_some() {
+    if *cache != Cache::Try || buf.vectored_mut().is_some() {
         return Now::Job;
     }
+    let now = read_spare(fd, buf.spare_capacity_mut(), at, cache);
+    if let Now::Read(n) = now {
+        // SAFETY: the kernel wrote the first `n` bytes of the spare capacity.
+        unsafe { buf.add_len(n) };
+    }
+    now
+}
+
+/// [`read`] into `spare`, a buffer's room, for a caller that found `cache` to be
+/// [`Cache::Try`].
+#[inline(always)]
+pub(super) fn read_spare(
+    fd: Raw,
+    spare: &mut [MaybeUninit<u8>],
+    at: u64,
+    cache: &mut Cache,
+) -> Now {
+    debug_assert!(*cache == Cache::Try);
     let Ok(offset) = i64::try_from(at) else {
         return Now::Job;
     };
-    let spare = buf.spare_capacity_mut();
     #[cfg(test)]
     crate::io::sys::file_calls::note(fd, (b'r', spare.len(), at));
     let iov = libc::iovec {
@@ -79,27 +110,30 @@ pub(super) fn read(fd: Raw, buf: &mut OwnedBuf, at: u64, cache: &mut Cache) -> N
         )
     };
     match res {
-        Ok(n) => {
-            // SAFETY: the kernel wrote the first `n` bytes of the spare
-            // capacity.
-            unsafe { buf.add_len(n) };
-            Now::Read(n)
+        Ok(n) => Now::Read(n),
+        Err(err) => refused(&err, cache),
+    }
+}
+
+/// What a read the kernel answered with `err` did, and what the file's next one does.
+#[cold]
+#[inline(never)]
+fn refused(err: &std::io::Error, cache: &mut Cache) -> Now {
+    match err.raw_os_error() {
+        Some(libc::EAGAIN) => {
+            *cache = Cache::Cold;
+            Now::Missed
         }
-        Err(err) => match err.raw_os_error() {
-            Some(libc::EAGAIN) => {
-                *cache = Cache::Cold;
-                Now::Missed
-            }
-            Some(libc::ENOSYS) => {
-                CALL.store(false, Ordering::Relaxed);
-                Now::Job
-            }
-            Some(libc::EOPNOTSUPP | libc::EINVAL) => {
-                *cache = Cache::Never;
-                Now::Job
-            }
-            // Any other answer is the job's to give.
-            _ => Now::Job,
-        },
+        Some(libc::ENOSYS) => {
+            CALL.store(false, Ordering::Relaxed);
+            *cache = Cache::Never;
+            Now::Job
+        }
+        Some(libc::EOPNOTSUPP | libc::EINVAL) => {
+            *cache = Cache::Never;
+            Now::Job
+        }
+        // Any other answer is the job's to give.
+        _ => Now::Job,
     }
 }

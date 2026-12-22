@@ -1559,6 +1559,24 @@ impl ReadState {
         after.wake(&mut self.waiters);
     }
 
+    /// The usual arrival of a stream's bytes, as [`take_arrival`](Self::take_arrival) takes it:
+    /// `chunk`, which holds some, taken for the one task that may wait, whose waker comes back.
+    /// Left where it is, and nothing changed, for any other.
+    #[cfg(ring)]
+    #[inline(always)]
+    pub(super) fn take_chunk(
+        &mut self,
+        chunk: &mut Option<crate::rt::shard::recv::RingChunk>,
+        epoch: u32,
+    ) -> Option<Waker> {
+        if epoch != self.epoch || self.lent.is_some() || self.waiters.many() {
+            return None;
+        }
+        self.ahead.push_held(Piece::Ring(chunk.take()?));
+        self.want = 0;
+        self.waiters.take_first()
+    }
+
     /// Drops the bytes read ahead and not read yet, once the kernel shut
     /// the reading half and dropped what its own queue held: a read after
     /// it answers the end (std's read does on unix; see proofs/tla/close/ShutRead.tla). The side

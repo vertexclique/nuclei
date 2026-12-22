@@ -87,6 +87,14 @@ impl Sleep {
     pub fn reset(self: Pin<&mut Self>, deadline: impl Into<Instant>) {
         self.get_mut().timer.reset(deadline.into());
     }
+
+    /// Out-of-line poll used by [`Timeout`](super::Timeout) after its inner
+    /// future returned `Pending`, so `Timeout<F>::poll` does not inline the
+    /// timer fast-path machinery into every future `F`.
+    #[inline(never)]
+    pub(super) fn poll_timeout(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.timer.poll(cx)
+    }
 }
 
 impl Future for Sleep {
@@ -322,9 +330,16 @@ impl<G: Grain> Timer<G> {
             }
             self.release();
         }
+        self.arm(shard, cx)
+    }
+
+    /// Arms an idle timer in the wheel of `shard`, which this thread runs.
+    #[inline(never)]
+    fn arm(&mut self, shard: &Shard, cx: &mut Context<'_>) -> Poll<()> {
+        debug_assert!(matches!(*self.state, State::Idle));
         let at = self.nanos();
         if clock::now_nanos() >= at {
-            *self.state = State::Done;
+            self.set_done();
             return ready(cx);
         }
         let at = shard.time_of(G::PRECISE, at);
@@ -333,16 +348,24 @@ impl<G: Grain> Timer<G> {
         let key = match armed {
             Ok(key) => key,
             Err(unused) => {
-                *self.state = State::Done;
+                self.set_done();
                 drop(unused);
                 return ready(cx);
             }
         };
-        *self.state = State::Local {
+        // Idle until now: nothing to drop.
+        self.state = ManuallyDrop::new(State::Local {
             owner: Arc::clone(&shard.shared),
             key,
-        };
+        });
         Poll::Pending
+    }
+
+    /// Leaves the timer done, for a caller whose state holds nothing (idle, or
+    /// taken out of it): what it held is not dropped.
+    #[inline(always)]
+    fn set_done(&mut self) {
+        self.state = ManuallyDrop::new(State::Done);
     }
 
     fn poll_remote(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -401,7 +424,11 @@ impl<G: Grain> Timer<G> {
     #[inline(always)]
     fn end_local(&mut self) {
         // The state is `Local`: its owner goes, and nothing else.
-        if let State::Local { owner, .. } = core::mem::replace(&mut *self.state, State::Done) {
+        if let State::Local { owner, .. } = &*self.state {
+            // SAFETY: the state is replaced next, without a drop, so the
+            // owner is taken out of it once.
+            let owner = unsafe { core::ptr::read(owner) };
+            self.set_done();
             drop(owner);
         }
     }
@@ -418,6 +445,12 @@ impl<G: Grain> Timer<G> {
         {
             self.end_local();
             return ready_in(here, cx);
+        }
+        // Its usual start: idle, on the shard this thread runs.
+        if let State::Idle = *self.state
+            && let Some(shard) = context::running_inside(here)
+        {
+            return self.arm(shard, cx);
         }
         self.poll_any(cx)
     }

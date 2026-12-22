@@ -285,11 +285,10 @@ impl ShardRing {
             return group.keep_local(back, item);
         };
         match group.take_in_now(back, item) {
-            Some(Some((user_data, charged))) => {
+            Some((user_data, charged)) => {
                 release_charge(&mut ops, user_data, charged);
                 true
             }
-            Some(None) => true,
             None => false,
         }
     }
@@ -459,7 +458,9 @@ impl ShardRing {
     }
 
     /// A file's call completed: the rest of a write goes on, else its end
-    /// is left for its task.
+    /// is left for its task. Out of line: inlined in the wait, it takes
+    /// registers that the sockets' completions there then spill.
+    #[inline(never)]
     fn complete_file(&self, user_data: u64, res: i32) {
         let Some(op) = self.file_ops.borrow_mut().remove(user_data & !FILE_TAG) else {
             return self.swept_file_ended(user_data);

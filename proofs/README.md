@@ -250,8 +250,9 @@ brings that behaviour back and must fail), and nuclei's task drops the future in
 decrement instead.
 
 A run that completes lets go of its reference in the completion's own exchange, the awaiter's
-waker taken just before it with the notifier's flag held across the exchange (`Header::claim`,
-`RawTask::run`): a handle that sees the completion holds the last reference, so its drop frees
+waker taken just before it with the notifier's flag held across the exchange (`Header::claim_seen`
+or `Header::claim`, `RawTask::run`): a handle that sees the completion holds the last reference, so
+its drop frees
 the task on the handle's thread, and the task's memory is back in the cache of the thread that
 awaits it before that thread goes on. An output no handle takes is taken out before that
 exchange and dropped after it, the task let go of, before the awaiter's wake. A registration of
@@ -308,7 +309,7 @@ the future's drop (and the terminate hook after it), an output nobody takes, wha
 as it is freed, a hook around the poll, and the shutdown on a task's panic. Each panic is caught
 where it happens. A panic of a hook or of the future's drop is the task's outcome for its handle,
 even one that cancelled: a cancel whose future's drop panicked ends as a completion with that
-panic, closed no more (`RawTask::settle_panicked`), and a completion with a panic keeps it for a
+panic, closed no more (`RawSched::settle_panicked`), and a completion with a panic keeps it for a
 handle that cancelled during the poll; a handle that waited for a closed task's future looks again
 once it is gone. With no handle left, a panic is logged. With `Shutdown`, a runner may drop a
 runnable instead of running it (`drop_runnable`). 22 more configurations: 8 that must pass
@@ -339,8 +340,9 @@ waker left in the cell, which the free drops with the memory, `AwaiterOnce`), an
 poll it with a new waker after each sleep (`HandleWakers = 2`). An abort handle (`AbortHandle`) is
 a waker clone, one reference, on a thread of its own: it cancels the task, then is dropped. The
 run's completion decides its claim of the awaiter on the word it read before the future's drop,
-which a cancel's notify may have made stale: the claim then holds NOTIFYING over an empty cell
-until its exchange, and a registration in that window wakes its own waker. 23 more
+which a cancel's notify may have made stale: the claim (`Header::claim`'s; `Header::claim_seen`
+fails on a word that changed) then holds NOTIFYING over an empty cell until its exchange, and a
+registration in that window wakes its own waker. 23 more
 configurations: 8 that must pass (the stopped push, awaited and cancelled with two runners; the
 handle that gives up, alone and with two runners; the poll and detach; the abort handle with an
 awaiting handle and a detached one; two wakers), 10 mutations (a push that takes no `keep`, a
@@ -354,7 +356,7 @@ ignores the flags, two threads in the cell at once, `OneAtTheCell`), and 5 witne
 thread dropping the future, the handle's cancel taking its own stored waker, the abort, a
 registration meeting a notification with an older waker stored, a claim on a stale word finding
 the cell empty). A registration that a notification met while it stored its waker takes the waker
-back and wakes it (`Header::register`'s second loop); removed, nothing in the model sleeps for
+back and wakes it (`Header::end_register`); removed, nothing in the model sleeps for
 good: every notifier but the completion changes the word before it takes, and the registration
 looks at the word again after it stores, and the completion's exchange fails on the word the
 registration changed and claims the waker then. The guard saves a poll, not a wake, so it has no
@@ -574,7 +576,7 @@ close in two steps, each break `ListConsistent`; a record let go before its list
 that finds the list closed, one that finds it full, the next owner taking back a block the first
 allocated). 3 more configurations run an owner's task that ends on the owner's own thread after
 its cache went (a thread-local dropped after the cache's as the thread ends, `Late`): the free
-finds no cache and takes the freeing threads' path to the block's record, its own (`keep_slow`,
+finds no cache and takes the freeing threads' path to the block's record, its own (`keep`,
 `give_back`), refused while the list is closed and pushed onto the next owner's list once that
 one opened it; the push is the same steps whichever thread runs them, so a freeing thread runs
 them in the model. 2 must pass (the safety properties above, and `Terminates`) and a witness
@@ -749,7 +751,10 @@ The reader takes the side with one fetch-or of busy: free, it takes the read-ahe
 the cache says the call would block) runs the driver's read at once into the read-ahead and
 takes that, or registers its waker. Held, it stores its waker in the contended set and raises
 the waiting bit; if that showed the side free, it takes the side once more, else it sleeps until
-the holder wakes it. Letting go is one compare-and-swap from the word the holder took to zero;
+the holder wakes it. A holder that wants the side only while no flag is up (`Side::with_free`, a
+file's read that the page cache may answer) takes it with one compare-and-swap from zero, and
+leaves a word with a flag up as it is. Letting go is one compare-and-swap from the word the
+holder took to zero;
 when flags came meanwhile it fails, and the holder takes them with one swap, still holding: the
 ready bit, it does the driver's part (and its own step again if it waited); the waiting bit, it
 takes the contended wakers, which it wakes once it has let go. Another thread may leave
@@ -2720,7 +2725,7 @@ clears only its own.
 ## The run loop's looks at its driver
 
 `loop` (`tla/loop/RunLoop.tla`) checks how often a shard's run loop looks at its IO driver
-(`src/rt/shard.rs`, `Shard::block_on`). Each turn, in any order, either a task runs, or no
+(`src/rt/shard/run.rs`, `Shard::run_loop`). Each turn, in any order, either a task runs, or no
 task runs and the future woke itself again, or nothing is ready and the loop spins and parks
 (both look). Every `N` task runs bring a look without waiting, and so do every `N` turns of
 the future's own. The code counts the runs down to the next one that weighs a look (the `N`th,
@@ -2932,7 +2937,9 @@ threads post a shard (`Shared::post_io`, `post_timer`, `drain_io_ops`, `drain_ti
 `Shard::apply_io_ops` and `has_posted_ops` in `src/rt/shard.rs`, `fire_timers` in
 `src/rt/shard/timers.rs`, `apply_mailbox` in `src/rt/shard/ring/keeper.rs`), and the arrivals a
 ring's thread queues for the holder of a source's read side (`Source::ring_arrival` in
-`src/io/source/ring.rs`, the deferred ARRIVALS in `src/io/source/hooks.rs`). A push claims the queue's next cell, writes its
+`src/io/source/ring.rs`, and `Source::ring_chunk`, which takes a stream's bytes under the owner's
+hold while the queue is empty and goes that way otherwise; the deferred ARRIVALS in
+`src/io/source/hooks.rs`). A push claims the queue's next cell, writes its
 item there, and only then counts it; a consumer reads the count once, pops at most that many,
 stops at a cell still being written, and takes off the count what it popped; a count of zero
 skips the queue. In the arrivals' use the ring's thread alone pushes: holding the side, it takes
@@ -3086,7 +3093,7 @@ elsewhere, which nothing does today. `tla/handoff/Retarget.tla` checks the waker
 the mover sets the target and looks at the flag, both sequentially consistent (1 that must pass,
 1 mutation with relaxed accesses that loses the wake, 1 witness of a wake that went to the old
 shard). `tla/handoff/SignalReuse.tla` checks the waker a shard's `block_on` keeps for the next one
-(`Shard::signal`, `keep_signal`, `block_on` and `finish_on_own` in `src/rt/shard/run.rs`;
+(`Shard::signal`, `keep_signal`, `block_on_erased` and `finish_on_own` in `src/rt/shard/run.rs`;
 `Signal::reset` in `src/rt/shard/signal.rs`): a call reuses the kept signal only if nothing else
 holds a clone of its waker (`Arc::strong_count == 1`) and its target never moved, and a call whose
 shard was taken during it keeps its signal out of the lost shard's cell. 5 configurations: 1 that
@@ -3126,7 +3133,7 @@ in the moment the worker said it parks, it sleeps, and a poll that blocks is nev
 park's end ringing nobody; the monitor sleeping on its first look; the monitor's second look
 answered before its store of `asleep` reaches memory, and the back-out's look at `asleep` answered
 before its store of the flag does, as a store buffer allows without the fences: each breaks
-`Watched`); and 1 witness (a back-out while the monitor sleeps). `tla/handoff/HandBack.tla` checks the hand-back (`src/rt/handoff/loan.rs`, `context::lent_back`): a task whose poll lost its shard, and that then calls into it (a `with`), asks for the shard back from its detached thread, where its call finds the old slot taken; it puts a lend task into the shard's queues and waits, its thread parked and running nothing, until a runner lends it the shard or the runtime shuts down. A runner polls the lend task as any task, in its worker loop or in a nested `block_on`'s loop; its bracket keeps the monitor off for the whole loan, it hands the shard's own queues back to their schedules (a task bound to it goes to its home), lends with a compare-and-swap from asked to lent and parks until the shard comes back, defers while a shard-local value is lent on its thread, and puts the lend task back into the shard's queues when its bracket finds the shard taken. The borrower runs its call inside the shard, hands the shard's own queues back to their schedules, and gives it back by return or by unwind; a shutdown wakes it, and a compare-and-swap from asked to gone settles it against a lend that came first. Sequentially consistent, as `ShardLocal.tla` is (the store order the bracket needs is `Handoff.tla`'s), with the leaf push, a detached thread's calls on the slot it was taken from (as `Handoff.tla`'s detached calls), the monitor's take and pin check, chains of handoffs, a runner that blocks for good, a cancel while a request waits, a panic or a block for good in the closure, a detached thread's bound task asking after its poll, a task bound to a thread woken into the shard's own queues by a runner's call or a borrower's closure, a worker stop and a shutdown. 42 configurations: 11 that must pass (at most one actor inside the shard, `Exclusive`; one holder of its value, `ExclusiveValue`; a detached thread inside it or holding its value only on a loan made to it; no request lost, `LendHeld`; a lent shard's borrower in its loan, `LentHasBorrower`, and a waiting lender's loan made, `LenderHasLoan`; no `with` answered with an error, `NoFailedWith`; a bound task run only on its own thread, `BoundOnCreator`; every request ending, served or told the runtime is gone, `HandBackDone`; every push run, `Rescued`: with two calls after a detach and a deferral, a chain of two handoffs with a runner blocked for good, nested `block_on` loops, a cancel and a panic with a bound task asking too, a closure that blocks for good (safety only), a shutdown, a worker stop, two borrowers, and bound tasks woken into the shard's queues on both sides of a loan; the chain and the two borrowers are checked for safety at full size and for progress on smaller runs, `HB_chain_done` and `HB_two_done`); 18 mutations, one for each guard (the code before the hand-back, which answers the access error, breaks `NoFailedWith`, as does a stopped worker refusing the lend task; a lend with no bracket, with no look at its claim, or with no wait for the shard back, and a borrower going in at once, each break `Exclusive`; a lend while the value is lent on the runner's thread, or by a borrower on its lent shard, break `ExclusiveValue`; a lend task dropped when its bracket finds the shard taken, or when deferred, breaks `LendHeld`; a borrower that waits for the lend alone, and a stopped worker that exits while a poll of its task runs detached, break `HandBackDone`; a lend or a gone written with a plain store, a panic that never gives the shard back, and a wait that runs the thread's tasks, so its bound task asks too, break `LentHasBorrower` or `LenderHasLoan`; a lend, or a give-back, that leaves the shard's own queues as they are, so the other thread runs a task bound to this one, breaks `BoundOnCreator`); and 13 witnesses (a loan, a deferral, a lend task finding the shard taken, a borrower told of a shutdown, a lend losing to it, a detached thread's leaf push backing out on its old slot, a detached call, a shard lost in a nested poll, a loan from a nested loop, a panic on a lent shard, a cancelled waiter served, a loan while the worker drains, a bound task's loan). `tla/handoff/Detached.tla` checks what the rest of a poll the monitor took does next on its thread (`blocking` and `block_on` in `src/sync/internal.rs`, `block_on_here` and `spawn_here` in `src/rt/runtime.rs`, `Here::detach` and `make_own_shard` in `src/rt/context.rs`, `finish_home` in `src/rt/workers.rs`): a `blocking_*` call or a nested `block_on` runs on the thread's own shard, made if it has none, with the home of the thread's bound tasks aimed at that shard from the take on (or from its making, if later), and parks the thread, its polls unbudgeted, only when no own shard can start; a spawn while no worker takes tasks goes to the shard the poll lost. 8 configurations: 3 that must pass (the wait ends, `WaitsEnd`; the bound task runs, `BoundRuns`; the spawned task runs, `SpawnRuns`; the own shard never asleep with the bound task pushed and no wake on its way, `NoStrandedBound`: a wait for a bound task with a spawn first, a wait for two ready operations with the budget perhaps spent, and a park with a spawn); 4 mutations, each the code before the fix (a park that keeps the spent budget spins forever, and one that makes no own shard never runs the bound task, both `WaitsEnd`; a home aimed at the taken shard until the poll ends sends the bound task's wake to the new runner, `NoStrandedBound`; a spawn onto the thread's own shard waits for a `block_on` that never comes, `SpawnRuns`); and 1 witness (a remote wake that ends the own shard's sleep in the wait). `lean/Nuclei/Handoff.lean` proves the word's packing (its epoch and its side come back
+`Watched`); and 1 witness (a back-out while the monitor sleeps). `tla/handoff/HandBack.tla` checks the hand-back (`src/rt/handoff/loan.rs`, `context::lent_back`): a task whose poll lost its shard, and that then calls into it (a `with`), asks for the shard back from its detached thread, where its call finds the old slot taken; it puts a lend task into the shard's queues and waits, its thread parked and running nothing, until a runner lends it the shard or the runtime shuts down. A runner polls the lend task as any task, in its worker loop or in a nested `block_on`'s loop; its bracket keeps the monitor off for the whole loan, it hands the shard's own queues back to their schedules (a task bound to it goes to its home), lends with a compare-and-swap from asked to lent and parks until the shard comes back, defers while a shard-local value is lent on its thread, and puts the lend task back into the shard's queues when its bracket finds the shard taken. The borrower runs its call inside the shard, hands the shard's own queues back to their schedules, and gives it back by return or by unwind; a shutdown wakes it, and a compare-and-swap from asked to gone settles it against a lend that came first. Sequentially consistent, as `ShardLocal.tla` is (the store order the bracket needs is `Handoff.tla`'s), with the leaf push, a detached thread's calls on the slot it was taken from (as `Handoff.tla`'s detached calls), the monitor's take and pin check, chains of handoffs, a runner that blocks for good, a cancel while a request waits, a panic or a block for good in the closure, a detached thread's bound task asking after its poll, a task bound to a thread woken into the shard's own queues by a runner's call or a borrower's closure, a worker stop and a shutdown. 42 configurations: 11 that must pass (at most one actor inside the shard, `Exclusive`; one holder of its value, `ExclusiveValue`; a detached thread inside it or holding its value only on a loan made to it; no request lost, `LendHeld`; a lent shard's borrower in its loan, `LentHasBorrower`, and a waiting lender's loan made, `LenderHasLoan`; no `with` answered with an error, `NoFailedWith`; a bound task run only on its own thread, `BoundOnCreator`; every request ending, served or told the runtime is gone, `HandBackDone`; every push run, `Rescued`: with two calls after a detach and a deferral, a chain of two handoffs with a runner blocked for good, nested `block_on` loops, a cancel and a panic with a bound task asking too, a closure that blocks for good (safety only), a shutdown, a worker stop, two borrowers, and bound tasks woken into the shard's queues on both sides of a loan; the chain and the two borrowers are checked for safety at full size and for progress on smaller runs, `HB_chain_done` and `HB_two_done`); 18 mutations, one for each guard (the code before the hand-back, which answers the access error, breaks `NoFailedWith`, as does a stopped worker refusing the lend task; a lend with no bracket, with no look at its claim, or with no wait for the shard back, and a borrower going in at once, each break `Exclusive`; a lend while the value is lent on the runner's thread, or by a borrower on its lent shard, break `ExclusiveValue`; a lend task dropped when its bracket finds the shard taken, or when deferred, breaks `LendHeld`; a borrower that waits for the lend alone, and a stopped worker that exits while a poll of its task runs detached, break `HandBackDone`; a lend or a gone written with a plain store, a panic that never gives the shard back, and a wait that runs the thread's tasks, so its bound task asks too, break `LentHasBorrower` or `LenderHasLoan`; a lend, or a give-back, that leaves the shard's own queues as they are, so the other thread runs a task bound to this one, breaks `BoundOnCreator`); and 13 witnesses (a loan, a deferral, a lend task finding the shard taken, a borrower told of a shutdown, a lend losing to it, a detached thread's leaf push backing out on its old slot, a detached call, a shard lost in a nested poll, a loan from a nested loop, a panic on a lent shard, a cancelled waiter served, a loan while the worker drains, a bound task's loan). `tla/handoff/Detached.tla` checks what the rest of a poll the monitor took does next on its thread (`blocking` and `block_on` in `src/sync/internal.rs`, `block_on_here`, `prepare_unworked` and `prepare_spawn_local` in `src/rt/runtime.rs`, `Here::detach` and `make_own_shard` in `src/rt/context.rs`, `finish_home` in `src/rt/workers.rs`): a `blocking_*` call or a nested `block_on` runs on the thread's own shard, made if it has none, with the home of the thread's bound tasks aimed at that shard from the take on (or from its making, if later), and parks the thread, its polls unbudgeted, only when no own shard can start; a spawn while no worker takes tasks goes to the shard the poll lost. 8 configurations: 3 that must pass (the wait ends, `WaitsEnd`; the bound task runs, `BoundRuns`; the spawned task runs, `SpawnRuns`; the own shard never asleep with the bound task pushed and no wake on its way, `NoStrandedBound`: a wait for a bound task with a spawn first, a wait for two ready operations with the budget perhaps spent, and a park with a spawn); 4 mutations, each the code before the fix (a park that keeps the spent budget spins forever, and one that makes no own shard never runs the bound task, both `WaitsEnd`; a home aimed at the taken shard until the poll ends sends the bound task's wake to the new runner, `NoStrandedBound`; a spawn onto the thread's own shard waits for a `block_on` that never comes, `SpawnRuns`); and 1 witness (a remote wake that ends the own shard's sleep in the wait). `lean/Nuclei/Handoff.lean` proves the word's packing (its epoch and its side come back
 out, a new poll writes a word no earlier poll wrote, every epoch below `2^63` fits) and the watch:
 the monitor's streak of four is five equal reads outside the shard, which a tick apart or more
 mean the poll has run at least four ticks, and a read that missed the poll just before one that
@@ -3183,7 +3190,7 @@ semaphore's pass wakes its front waiter and serves nobody else until it acts (`P
 `RawSemaphore`, `wants_drain` in `src/sync/queue.rs`). A waiter in `Stalls` is never polled again
 once it queued (a `join!` branch while its task blocks elsewhere, a future kept or forgotten, a
 bound task leaked when its home thread is gone, `src/rt/handoff/home.rs`); a pair in `Nest` is a
-nested blocking wait on one thread (`blocking` in `src/sync/internal.rs`, a `Shard::block_on`
+nested blocking wait on one thread (`blocking` in `src/sync/internal.rs`, a `Shard::block_on_erased`
 frame in `src/rt/shard/run.rs` that polls only its own future), whose outer waiter is polled only
 once the inner one ended. 6 configurations: 1 that must pass (two waiters always polled again:
 one at a time, and both end, `OthersEnd`); 1 mutation (a release that hands the lock to nobody,
@@ -3208,7 +3215,7 @@ through the release's pass, which hands it to a thread that queued for it in bet
 whose first attempt fails queues, and a grant in the poll that queued it (its own queueing's pass,
 or its retry) spends one too. Each poll of a task gets a fresh budget and puts the one before back
 after it (`enter_task`, `leave_task`), and so does each poll of a `block_on` future, nested in a
-task's poll or not (`enter`, `leave` in `Shard::run_loop`). An IO operation spends one first and
+task's poll or not (`enter`, `leave` in `Shard::poll_woken`). An IO operation spends one first and
 gets it back when it answers Pending (`poll_budget`, `refund`): only progress spends. The await of
 a handle whose task already finished takes the output, which cannot be undone, so it is to look at
 the budget first and spend once it took the output, as a receive does: a loop over finished
@@ -3410,7 +3417,7 @@ the handoff threshold (`Builder::on_long_poll`): the notes a runtime with the ho
 around its poll hooks (`compose`, `begin` and `end` in `src/rt/notes.rs`), the slot's task
 (`Slot::note_task` and `Slot::task` in `src/rt/handoff/slot.rs`), the monitor's tick loop and
 `report_long` (`run` in `src/rt/handoff/monitor.rs`), and the runner's polls and calls into the
-runtime (`poll` and `current` in `src/rt/context.rs`, `Shard::block_on` in `src/rt/shard/run.rs`,
+runtime (`poll` and `current` in `src/rt/context.rs`, `Shard::block_on_erased` in `src/rt/shard/run.rs`,
 the order of a task's run in `src/rt/task/raw.rs`). A poll goes out of the shard with a new epoch;
 a task's poll then notes its task in the slot, keeping the one it replaced on the thread's stack,
 and puts that one back at its end, before it comes back in; a `block_on` future's poll notes

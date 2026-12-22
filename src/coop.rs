@@ -144,7 +144,9 @@ pub(crate) fn spend_in(left: &Cell<u64>, waker: &Waker) -> bool {
 #[inline(never)]
 pub(crate) fn refused(waker: &Waker) -> bool {
     crate::rt::counters::budget_yield();
-    waker.wake_by_ref();
+    // Kept a reference: fat LTO else passes the waker's two words instead, and every poll that
+    // may end here, a channel's receive for one, holds both in saved registers all the way.
+    core::hint::black_box(waker).wake_by_ref();
     false
 }
 

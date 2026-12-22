@@ -14,9 +14,28 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Clocks of live runtimes that were paused or advanced: while none is, every
-/// clock reads the system's.
-static ALTERED: AtomicUsize = AtomicUsize::new(0);
+/// What the timers' reading of the clock looks at, side by side so that one
+/// address reaches both.
+struct Source {
+    /// The origin's reading of the monotonic clock: [`UNREAD`] until the
+    /// origin is made, [`THROUGH_STD`] where the clock is read through std's
+    /// instants.
+    reading: AtomicU64,
+    /// [`ALTERED`] for each clock of a live runtime that was paused or
+    /// advanced (while there is none, every clock reads the system's), and
+    /// [`INDIRECT`] until `reading` holds the origin's: naught, a reading of
+    /// the monotonic clock less `reading` is the time.
+    marks: AtomicUsize,
+}
+
+static SOURCE: Source = Source {
+    reading: AtomicU64::new(UNREAD),
+    marks: AtomicUsize::new(INDIRECT),
+};
+const UNREAD: u64 = u64::MAX;
+const THROUGH_STD: u64 = u64::MAX - 1;
+const INDIRECT: usize = 1;
+const ALTERED: usize = 2;
 
 /// The origin every clock's nanoseconds count from, and every shard's timer
 /// wheel its milliseconds: an instant of std's, and the reading of the
@@ -59,20 +78,13 @@ pub(crate) fn reads_directly() -> bool {
     origin_of().reading.is_some()
 }
 
-/// The origin's reading of the monotonic clock, kept where one load reaches
-/// it: [`UNREAD`] until the origin is made, [`THROUGH_STD`] where the clock
-/// is read through std's instants.
-static READING: AtomicU64 = AtomicU64::new(UNREAD);
-const UNREAD: u64 = u64::MAX;
-const THROUGH_STD: u64 = u64::MAX - 1;
-
 /// The system's monotonic clock now, in nanoseconds after the origin: what
 /// [`nanos`] of `Instant::now()` gives, read without std's arithmetic where
 /// std's instants are the clock's readings (Linux, Android), and through it
 /// elsewhere.
-#[inline]
+#[inline(always)]
 pub(crate) fn system_nanos() -> u64 {
-    let origin = READING.load(Ordering::Relaxed);
+    let origin = SOURCE.reading.load(Ordering::Relaxed);
     if origin < THROUGH_STD
         && let Some(now) = monotonic()
     {
@@ -87,11 +99,14 @@ pub(crate) fn system_nanos() -> u64 {
 fn system_nanos_slow(origin: u64) -> u64 {
     if origin == UNREAD {
         let reading = origin_of().reading.unwrap_or(THROUGH_STD);
-        READING.store(reading, Ordering::Relaxed);
-        if reading < THROUGH_STD
-            && let Some(now) = monotonic()
-        {
-            return now.saturating_sub(reading);
+        SOURCE.reading.store(reading, Ordering::Relaxed);
+        if reading < THROUGH_STD {
+            // Release: a reader that finds the mark gone reads the origin's
+            // reading stored above.
+            SOURCE.marks.fetch_and(!INDIRECT, Ordering::Release);
+            if let Some(now) = monotonic() {
+                return now.saturating_sub(reading);
+            }
         }
     }
     nanos(Instant::now())
@@ -102,14 +117,13 @@ fn system_nanos_slow(origin: u64) -> u64 {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 fn monotonic() -> Option<u64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid timespec for the call to fill in.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+    let mut ts = core::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` is room for the timespec the call fills in.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) } != 0 {
         return None;
     }
+    // SAFETY: the call succeeded, so it wrote the timespec.
+    let ts = unsafe { ts.assume_init() };
     // The monotonic clock counts up from boot: neither field is negative, and
     // the nanoseconds fit 64 bits for centuries.
     Some(
@@ -145,19 +159,23 @@ fn reading_of(at: Instant) -> Option<u64> {
 /// together. std has named the two fields `tv_sec` and `tv_nsec`, and
 /// `secs` and `nanos` since its 2026-12-12 nightly; either is read.
 fn shown_reading(shown: &str) -> Option<u64> {
-    let field = |names: &[&str]| -> Option<u64> {
-        names.iter().find_map(|name| {
-            let from = shown.find(name)? + name.len();
-            let digits = shown[from..].trim_start_matches(' ');
-            let end = digits
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(digits.len());
-            digits[..end].parse().ok()
-        })
-    };
-    field(&["tv_sec:", "secs:"])?
-        .checked_mul(1_000_000_000)?
-        .checked_add(field(&["tv_nsec:", "nanos:"])?)
+    let (mut secs, mut nanos) = (None, None);
+    let mut parts = shown.split(':');
+    let mut name = parts.next()?;
+    for part in parts {
+        let digits = part.trim_start_matches(' ');
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        let value = digits[..end].parse::<u64>().ok();
+        if name.ends_with("tv_sec") || name.ends_with("secs") {
+            secs = value;
+        } else if name.ends_with("tv_nsec") || name.ends_with("nanos") {
+            nanos = value;
+        }
+        name = part;
+    }
+    secs?.checked_mul(1_000_000_000)?.checked_add(nanos?)
 }
 
 /// A runtime's clock.
@@ -171,7 +189,7 @@ pub(crate) struct Clock {
     skew: AtomicI64,
     /// The latest time read, so reads never go backwards.
     last: AtomicU64,
-    /// Counted in [`ALTERED`].
+    /// Counted in [`Source::marks`].
     altered: AtomicBool,
     /// An advance of the paused clock is being decided
     /// ([`try_advance`](crate::rt::paused::try_advance)).
@@ -236,7 +254,7 @@ impl Clock {
     /// Marks the clock altered, once.
     fn alter(&self) {
         if !self.altered.swap(true, Ordering::AcqRel) {
-            ALTERED.fetch_add(1, Ordering::AcqRel);
+            SOURCE.marks.fetch_add(ALTERED, Ordering::AcqRel);
         }
     }
 
@@ -376,7 +394,7 @@ impl Clock {
 impl Drop for Clock {
     fn drop(&mut self) {
         if *self.altered.get_mut() {
-            ALTERED.fetch_sub(1, Ordering::AcqRel);
+            SOURCE.marks.fetch_sub(ALTERED, Ordering::AcqRel);
         }
     }
 }
@@ -386,7 +404,7 @@ impl Drop for Clock {
 /// work.
 #[inline]
 pub(crate) fn any_altered() -> bool {
-    ALTERED.load(Ordering::Relaxed) != 0
+    SOURCE.marks.load(Ordering::Relaxed) >= ALTERED
 }
 
 /// Nanoseconds after the clock origin of `at`, for the deadlines shards
@@ -398,7 +416,7 @@ pub(crate) fn to_nanos(at: Instant) -> u64 {
 /// [`now`] in nanoseconds after the origin: what the timers and the wheels
 /// read.
 ///
-/// The system's time is read before the look at [`ALTERED`], as in
+/// The system's time is read before the look at [`Source::marks`], as in
 /// [`Clock::now`]: a reading that finds no clock altered took it before any
 /// pause marked its clock.
 ///
@@ -410,10 +428,44 @@ pub(crate) fn to_nanos(at: Instant) -> u64 {
 /// order in the Rust memory model, which is why the Miri run of
 /// `reads_never_go_backwards_across_pauses_on_many_threads` disables
 /// weak-memory emulation (`-Zmiri-disable-weak-memory-emulation`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[inline(always)]
+pub(crate) fn now_nanos() -> u64 {
+    let read = monotonic();
+    // Acquire: pairs with the Release that cleared `INDIRECT`.
+    if let Some(now) = read
+        && SOURCE.marks.load(Ordering::Acquire) == 0
+    {
+        return now.saturating_sub(SOURCE.reading.load(Ordering::Relaxed));
+    }
+    now_nanos_marked(read.unwrap_or(UNREAD))
+}
+
+/// [`now_nanos`] where the clock is read through std's instants.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[inline]
 pub(crate) fn now_nanos() -> u64 {
     let system = system_nanos();
-    if ALTERED.load(Ordering::Relaxed) == 0 {
+    if !any_altered() {
+        return system;
+    }
+    altered_now_nanos(system)
+}
+
+/// [`now_nanos`] while some clock is altered, or the clock is not read
+/// directly (yet), `read` what the monotonic clock read before the look, or
+/// [`UNREAD`]: out of line, so the common read keeps its frame small.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cold]
+#[inline(never)]
+fn now_nanos_marked(read: u64) -> u64 {
+    let origin = SOURCE.reading.load(Ordering::Relaxed);
+    let system = if read != UNREAD && origin < THROUGH_STD {
+        read.saturating_sub(origin)
+    } else {
+        system_nanos()
+    };
+    if !any_altered() {
         return system;
     }
     altered_now_nanos(system)
@@ -434,7 +486,7 @@ fn altered_now_nanos(system: u64) -> u64 {
 #[inline]
 pub(crate) fn now() -> Instant {
     let system = Instant::now();
-    if ALTERED.load(Ordering::Relaxed) == 0 {
+    if !any_altered() {
         return system;
     }
     altered_now(system)

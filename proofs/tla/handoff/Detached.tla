@@ -3,11 +3,12 @@
 (* A thread that waits after the monitor took its shard: the rest of the   *)
 (* poll the take found it in calls `blocking_*` or `block_on`, or spawns a *)
 (* task (src/sync/internal.rs: `blocking`, `block_on`, `wait_here`;        *)
-(* src/rt/runtime.rs: `block_on_here`, `spawn_here`, `lost_spawn`;         *)
-(* src/rt/shard/run.rs: `finish_on_own`, `Shard::run_loop`; src/rt/        *)
-(* context.rs: `Here::detach`, `make_own_shard`, `aim_home`; src/rt/       *)
-(* handoff/home.rs: `Home::push`; src/rt/handoff/target.rs: `Target`;      *)
-(* src/rt/workers.rs: `finish_home`; src/coop.rs: `outside`).              *)
+(* src/rt/runtime.rs: `block_on_here`, `prepare_unworked`,                 *)
+(* `prepare_spawn_local`, `lost_spawn`; src/rt/shard/run.rs:               *)
+(* `finish_on_own`, `Shard::run_loop`; src/rt/context.rs: `Here::detach`,  *)
+(* `make_own_shard`, `aim_home`; src/rt/handoff/home.rs: `Home::push`;     *)
+(* src/rt/handoff/target.rs: `Target`; src/rt/workers.rs: `finish_home`;   *)
+(* src/coop.rs: `outside`).                                                *)
 (*                                                                          *)
 (* Who acts. D, the thread whose shard S the monitor took while D was in   *)
 (* the poll of S's task T: D is detached, and T's code runs on. B, the     *)
@@ -123,7 +124,7 @@ D_call:                                                                      \* 
         ownMade := TRUE;                                                     \* made now
         if Mutation # "home_not_moved" then target := "own"; end if;         \* and the home aimed at it first
     end if;                                                                  \* the own shard's loop
-O_poll:                                                                      \* `run_loop`'s poll of the future
+O_poll:                                                                      \* the loop's poll of the future (`poll_woken`)
     \* `coop::enter`: a fresh budget for the poll, the thread's put back after it.
     PollWait(Budget, FALSE, woken);                                          \* the poll
 O_ready:                                                                     \* its outcome

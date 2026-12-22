@@ -3,7 +3,7 @@
 (* Which runtime the code on a thread sees as current, and whose timer    *)
 (* wheels are in place, while one runtime's `block_on` runs nested on the *)
 (* shard of another (src/rt/runtime.rs: `block_on_here`, `current`,        *)
-(* `with_clock`, `spawn`, `spawn_unworked`, `visitor_hooks`;              *)
+(* `with_clock`, `spawn`, `prepare_unworked`, `visitor_hooks`;            *)
 (* src/rt/shard/foreign.rs: `Shard::block_on_nested`, `Shard::serving`,   *)
 (* `Shard::serves_other`, `Shard::mark_served`, `Shard::block_on_foreign`, *)
 (* `poll_inside`, `Aside`, `side_for`, `Frame`; src/rt/sched.rs:          *)
@@ -43,7 +43,7 @@
 (* a frame of X is still on S (its sleep would read as elapsed).           *)
 (*                                                                          *)
 (* A task of S is L's, or a visitor of X: spawned by X's code on S       *)
-(* because X has no worker (`spawn_unworked`), it runs marked on its       *)
+(* because X has no worker (`prepare_unworked`), it runs marked on its     *)
 (* schedule so each poll, and its drop, has X current (`Visiting`); its   *)
 (* sleeps wait in the wheels in place, L's (a limit: a witness says so).   *)
 (*                                                                          *)
@@ -174,7 +174,7 @@ Step:                                                                        \* 
         or                                                                   \* the code calls `X.block_on(f)`: nested on S
             await ~InLoop /\ Len(frames) < MaxStack;                         \* code runs, room left
             with x \in Runtimes do                                           \* any runtime
-                \* `block_on_here`: x current, then the decision. Fixed: foreign when x is not L
+                \* `block_on_with`, `block_on_here`: x current, then the decision. Fixed: foreign when x is not L
                 \* (`Shard::serving`). MUTATION previous_decides: foreign when x is not the runtime the
                 \* call found, the loop then run under that one (as the first wheel-per-runtime change
                 \* had it). MUTATION no_switch: never foreign, the loop under x (as before both).

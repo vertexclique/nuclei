@@ -1,9 +1,10 @@
 ------------------------------ MODULE TimerLocal ------------------------------
 (***************************************************************************)
 (* A sleep armed in its own shard's wheel (src/time/sleep.rs:              *)
-(* `Timer::poll_local`, `Timer::release_armed`, `TimerOp::Remove`;         *)
-(* src/rt/shard/going.rs: the going shard's `take_wakers`), when its task  *)
-(* moves to another shard or the shard goes.                               *)
+(* `Timer::poll`, `Timer::poll_local`, `Timer::arm`,                       *)
+(* `Timer::release_armed`, `TimerOp::Remove`; src/rt/shard/going.rs: the   *)
+(* going shard's `take_wakers`), when its task moves to another shard or   *)
+(* the shard goes.                                                         *)
 (*                                                                          *)
 (* In plain words: polled on a shard, a sleep arms a timer in that shard's *)
 (* wheel and keeps its key; polled there again it is done once the timer   *)

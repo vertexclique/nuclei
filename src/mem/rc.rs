@@ -33,9 +33,10 @@ struct Block<T> {
 impl<T> Unpin for BlockRc<T> {}
 
 impl<T> BlockRc<T> {
-    /// `value`, shared, with one handle.
+    /// What `value` makes, shared, with one handle: made once the block is there, so it is written
+    /// in place and not copied from the stack.
     #[inline]
-    pub(crate) fn new(value: T) -> Self {
+    pub(crate) fn new_with(value: impl FnOnce() -> T) -> Self {
         let (ptr, owner) = super::alloc(Layout::new::<Block<T>>());
         let ptr = ptr.cast::<Block<T>>();
         // SAFETY: fresh memory of the block's layout, written once here.
@@ -43,7 +44,7 @@ impl<T> BlockRc<T> {
             ptr.as_ptr().write(Block {
                 count: Cell::new(1),
                 owner,
-                value,
+                value: value(),
             });
         }
         Self {
@@ -97,11 +98,14 @@ impl<T> BlockRc<T> {
     /// The last handle's drop: the value's, then the block's.
     #[inline(never)]
     fn drop_last(&mut self) {
-        let owner = self.block().owner;
         // SAFETY: the last handle: nothing reaches the block now. The value
-        // is dropped in place, then its memory goes back where it came from.
+        // is dropped in place, then its memory goes back where it came from:
+        // the owner, which has no drop, is read only then, so no register
+        // keeps it over the value's.
         unsafe {
-            core::ptr::drop_in_place(self.ptr.as_ptr());
+            let block = self.ptr.as_ptr();
+            core::ptr::drop_in_place(&raw mut (*block).value);
+            let owner = (*block).owner;
             super::free(self.ptr.cast(), Layout::new::<Block<T>>(), owner);
         }
     }

@@ -8,7 +8,10 @@ use std::io;
 use std::sync::Arc;
 
 use super::super::context;
-use super::{DEFAULT, Inner, Runtime, Task, context_hooks, spawn_here, spawn_on, spawn_unworked};
+use super::{
+    DEFAULT, Inner, Runtime, SpawnPlan, Task, prepare_spawn_on, prepare_unworked, spawn_local,
+    spawn_planned,
+};
 
 /// The process default runtime, started now if it is not running; the
 /// error of its start, if it cannot.
@@ -47,6 +50,16 @@ fn ensure_shard() -> io::Result<()> {
     context::own_shard().map(drop)
 }
 
+fn prepare_try_spawn(inner: &Inner) -> io::Result<SpawnPlan> {
+    match inner.workers.place(inner.id, inner.local_margin) {
+        Some(shard) => Ok(prepare_spawn_on(inner, shard)),
+        None => {
+            ensure_shard()?;
+            Ok(prepare_unworked(inner))
+        }
+    }
+}
+
 /// [`spawn`](super::spawn) on `inner`, or on worker `worker` of it.
 pub(crate) fn try_spawn<F>(
     inner: &Arc<Inner>,
@@ -60,13 +73,7 @@ where
     if let Some(worker) = worker {
         return super::placement::spawn_on_worker(inner, worker, future);
     }
-    match inner.workers.place(inner.id, inner.local_margin) {
-        Some(shard) => Ok(spawn_on(inner, shard, future)),
-        None => {
-            ensure_shard()?;
-            Ok(spawn_unworked(inner, future))
-        }
-    }
+    Ok(spawn_planned(prepare_try_spawn(inner)?, future))
 }
 
 /// [`spawn_local`](super::spawn_local), on worker `worker` if named, which
@@ -89,7 +96,7 @@ where
         ));
     }
     ensure_shard()?;
-    Ok(spawn_here::<_, true>(future, context_hooks()))
+    Ok(spawn_local(future))
 }
 
 /// [`spawn_blocking`](super::spawn_blocking); a worker named for it is

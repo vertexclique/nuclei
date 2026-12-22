@@ -100,9 +100,8 @@ impl ReadState {
     fn lower_floor(&mut self, n: usize) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            self.left = self
-                .left
-                .saturating_sub(u32::try_from(n).unwrap_or(u32::MAX));
+            // In `usize`, so `n` needs no check of its own; no more than `left`, so it fits back.
+            self.left = (self.left as usize).saturating_sub(n) as u32;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = n;

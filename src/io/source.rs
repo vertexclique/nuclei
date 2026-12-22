@@ -48,10 +48,9 @@ macro_rules! owner_poll {
         // From a task's code on a shard the monitor watches, the call is marked until the
         // settle; a shard taken meanwhile is left to the poll of any thread.
         if after.enter() {
-            let hooks = $src.hooks_in($io.shard);
             match $side.poll_owner(
                 &mut after,
-                &hooks,
+                || $src.hooks_in($io.shard),
                 #[inline(always)]
                 |$st, $after| {
                     let $waker = $wk;
@@ -65,6 +64,7 @@ macro_rules! owner_poll {
                     // Taken out here, the `dyn` step holds the waker, so the poll's context
                     // never leaves its frame.
                     let $waker = $wk;
+                    let hooks = $src.hooks_in($io.shard);
                     let poll = held.finish_poll(poll, &mut after, &hooks, &mut |$st, $after| {
                         #[cfg(unix)]
                         $st.drive();
@@ -978,7 +978,7 @@ impl Source {
     /// [`settle`](Self::settle) for a step that left something, or one of a marked call
     /// (`After::enter`) that left more than a waker, whose call ends first.
     #[inline(never)]
-    fn settle_rest(self: &Arc<Self>, mut after: After) {
+    pub(crate) fn settle_rest(self: &Arc<Self>, mut after: After) {
         if after.marked() {
             context::unmark_call();
         }

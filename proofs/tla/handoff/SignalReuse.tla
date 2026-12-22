@@ -1,9 +1,9 @@
 ---------------------------- MODULE SignalReuse ----------------------------
 (***************************************************************************)
 (* The waker a shard's `block_on` keeps for the next one (src/rt/shard/    *)
-(* run.rs: `Shard::signal`, `Shard::keep_signal`, `Shard::block_on` and    *)
-(* `finish_on_own`; src/rt/shard/signal.rs: `Signal::reset`, the clone and *)
-(* drop of its wakers; src/rt/handoff/target.rs: `Target::move_to`).       *)
+(* run.rs: `Shard::signal`, `Shard::keep_signal`, `Shard::block_on_erased` *)
+(* and `finish_on_own`; src/rt/shard/signal.rs: `Signal::reset`, the clone *)
+(* and drop of its wakers; src/rt/handoff/target.rs: `Target::move_to`).   *)
 (*                                                                          *)
 (* Who acts. The shard's runner, which makes `block_on` calls one after    *)
 (* another on the shard (whichever thread runs it: a take hands the shard  *)

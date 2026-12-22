@@ -177,7 +177,8 @@ begin
 W_set:
     ready := TRUE;
 T_raise:
-    \* `take`: one fetch_or of WAKING; over anything but WAITING it takes nothing.
+    \* `take`: WAKING raised in one step, by an exchange over WAITING or else by a fetch_or;
+    \* over anything but WAITING it takes nothing.
     if registering \/ waking then
         waking := TRUE;
         goto Done;

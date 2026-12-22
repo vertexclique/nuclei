@@ -184,7 +184,14 @@ impl AtomicWaker {
     pub fn take(&self) -> Option<Waker> {
         // AcqRel: acquires the slot from the last registration and, when
         // WAKING was raised over a registration, tells it to wake itself.
-        if self.state.fetch_or(WAKING, Ordering::AcqRel) != WAITING {
+        // The exchange raises it over WAITING, the common case, where the
+        // answer of a `fetch_or` would take a loop.
+        if self
+            .state
+            .compare_exchange(WAITING, WAKING, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+            && self.state.fetch_or(WAKING, Ordering::AcqRel) != WAITING
+        {
             return None;
         }
         // SAFETY: WAKING was raised over WAITING, so no registration is in
@@ -193,6 +200,13 @@ impl AtomicWaker {
         // Release: hands the slot back, empty, to the next registration.
         self.state.fetch_and(!WAKING, Ordering::Release);
         taken
+    }
+
+    /// Whether a waker is registered, for the cell's owner.
+    #[inline]
+    pub(crate) fn is_held(&mut self) -> bool {
+        // SAFETY: the cell is borrowed for this look alone.
+        self.waker.with_mut(|slot| unsafe { (*slot).is_some() })
     }
 
     /// Wakes the registered waker, if any, and clears the cell.
