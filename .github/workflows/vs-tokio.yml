@@ -22,7 +22,7 @@ env:
   BASE_SHA: 3731c408b7793df3a3640f54b70d824a82a4e270
   # Pull request 64.
   HEAD_REF: refs/heads/pr64-fixes
-  HEAD_SHA: 607fdd0ad94bc1938e14c707bd4a914d78f505fc
+  HEAD_SHA: 7bcdde54adcd56987d571a12fd43e72df5b2e06c
 
 jobs:
   counts:
