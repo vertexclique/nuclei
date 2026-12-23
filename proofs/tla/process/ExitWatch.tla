@@ -28,8 +28,13 @@
 (* side publishes, then looks, so whichever looks second sees the other,   *)
 (* and the swap leaves the watch to one of them.                           *)
 (*                                                                          *)
-(* What is abstract: a shard is its watch and its completion queue; the   *)
-(* waker is a flag (`AtomicWaker`: a wake takes it).                       *)
+(* What is abstract: a shard is its watch and its completion queue; the    *)
+(* waker is a flag (`AtomicWaker`: a wake takes it). A watch that a kqueue *)
+(* shard cannot make yet (macOS, while it ends the child: no live process  *)
+(* has the pid, and there is nothing to reap) waits in that shard's        *)
+(* mailbox for its next turn (src/rt/shard/children.rs `watch`): it is the *)
+(* shard's watch all the while (`armed`), and is let go of as any other    *)
+(* when the shard stops.                                                   *)
 (***************************************************************************)
 EXTENDS Integers, TLC
 

@@ -314,6 +314,10 @@ impl Exit {
     #[cfg(unix)]
     pub(crate) fn reap_by_pid(&self) -> Option<Result<ExitStatus, i32>> {
         use std::os::unix::process::ExitStatusExt;
+        #[cfg(test)]
+        if still_ending() {
+            return None;
+        }
         if !self.busy() {
             return None;
         }
@@ -436,6 +440,24 @@ fn at_let_go() {
     if let Some(hook) = AT_LET_GO.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// How many looks of this thread at a child that exited still find
+    /// nothing to reap: the time macOS takes to end a child, in which no
+    /// live process has the pid and the child cannot be reaped yet.
+    pub(crate) static STILL_ENDING: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// Takes one of the looks a test said find nothing to reap, if any is left.
+#[cfg(all(test, unix))]
+fn still_ending() -> bool {
+    STILL_ENDING.with(|left| {
+        let n = left.get();
+        left.set(n.saturating_sub(1));
+        n > 0
+    })
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]

@@ -209,6 +209,38 @@ mod unix {
         });
     }
 
+    /// While macOS ends a child, no live process has its pid and there is
+    /// nothing to reap yet, for as long as the system takes: a watch made
+    /// then finds the child gone and unreaped, look after look. Each look
+    /// is made on a turn of the shard of its own, so their number is not
+    /// bounded by the stack (a hundred thousand here, each of which would
+    /// nest in the one before if the watch were made again at once).
+    #[cfg(all(readiness, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn a_child_gone_before_it_can_be_reaped_is_looked_at_turn_after_turn() {
+        crate::block_on(async {
+            let mut child = sh("exit 3").spawn().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut backoff = Duration::from_micros(100);
+            while !exited(child.id()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the child never exited"
+                );
+                crate::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(20));
+            }
+            crate::process::exit::STILL_ENDING.with(|left| left.set(100_000));
+            let status = within(child.wait()).await.unwrap();
+            assert_eq!(status.code(), Some(3));
+            assert_eq!(
+                crate::process::exit::STILL_ENDING.with(core::cell::Cell::get),
+                0
+            );
+            assert!(reaped(child.id()));
+        });
+    }
+
     #[test]
     fn kill_ends_the_child_and_waits_for_its_exit() {
         crate::block_on(async {

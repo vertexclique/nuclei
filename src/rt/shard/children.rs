@@ -3,8 +3,10 @@
 //! its pid in kqueue's `EVFILT_PROC`) or a port (a wait packet on the
 //! process handle), as operations on a ring. The driver reaps the child
 //! when the exit comes and stores its outcome; a report with the child
-//! still running (it cannot come, but costs nothing to take) watches it
-//! again.
+//! still running watches it again. macOS makes that report: while it ends
+//! a child, no live process has the pid (a watch finds none to make) and
+//! there is nothing to reap yet. The watch is then made again on the
+//! shard's next turn, through its mailbox, until the child can be reaped.
 
 use std::sync::Arc;
 
@@ -50,8 +52,15 @@ impl Shard {
             Err(err) => return exit.finish(Err(errno(&err))),
         };
         match self.register_exit(&exit, token) {
-            // Exited already: its exit is taken now.
-            Ok(false) => self.exit_came(token),
+            // Exited already: its exit is taken now. One that cannot be
+            // reaped yet is watched again on the shard's next turn, not
+            // from inside this watch: the wait may take many looks, and
+            // each would nest in the one before.
+            Ok(false) => {
+                if let Some(exit) = self.take_exit(token) {
+                    self.shared.post_io(IoOp::Watch(exit));
+                }
+            }
             Ok(true) => {}
             Err(err) => {
                 self.children.borrow_mut().remove(token);
@@ -89,9 +98,15 @@ impl Shard {
 
     /// The driver reported the exit of the child of `token`.
     pub(super) fn exit_came(&self, token: u64) {
-        let Some(watched) = self.children.borrow_mut().remove(token) else {
-            return;
-        };
+        if let Some(exit) = self.take_exit(token) {
+            self.watch(exit);
+        }
+    }
+
+    /// Ends the watch of `token` and reaps its child, whose outcome is
+    /// stored; a child that cannot be reaped yet is given back, unwatched.
+    fn take_exit(&self, token: u64) -> Option<Arc<Exit>> {
+        let watched = self.children.borrow_mut().remove(token)?;
         let exit = watched.exit;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let outcome = {
@@ -111,8 +126,11 @@ impl Shard {
                 .transpose()
         };
         match outcome {
-            Some(outcome) => exit.finish(outcome),
-            None => self.watch(exit),
+            Some(outcome) => {
+                exit.finish(outcome);
+                None
+            }
+            None => Some(exit),
         }
     }
 
