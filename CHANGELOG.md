@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.11
+
+### Fixed
+
+- **A child that is still ending when its exit is first waited for no longer overflows the stack
+  on macOS.** While macOS ends a child, no live process has its pid, so a watch of it cannot be
+  made, and there is nothing to reap yet. The driver took the missing process for an exit, found
+  nothing to reap, and made the watch again from inside the one before, for as long as the system
+  took to end the child: on a busy machine that ran the thread out of stack and ended the
+  program. The watch is now made again on the shard's next turn, so the wait takes no stack
+  however long it lasts, and the shard serves its other work between the looks. Linux and Windows
+  are unchanged.
+
 ## 0.5.10
 
 ### Fixed
